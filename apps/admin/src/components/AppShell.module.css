@@ -1,0 +1,142 @@
+.shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--veyra-canvas);
+  color: var(--veyra-ink);
+}
+
+.skipLink {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 12px 16px;
+  background-color: var(--veyra-ink);
+  color: var(--veyra-paper);
+  font-weight: 600;
+  text-decoration: none;
+  border-radius: 0 0 var(--veyra-radius) 0;
+}
+
+.skipLink:focus {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  border-radius: var(--veyra-radius);
+}
+
+.header {
+  background-color: var(--veyra-paper);
+  border-bottom: 1px solid var(--veyra-divider);
+}
+
+.nav {
+  width: min(var(--veyra-max-width), calc(100% - 32px));
+  margin: 0 auto;
+  padding: 12px 0;
+  min-height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+
+.brandGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.brandLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  color: var(--veyra-ink);
+  text-decoration: none;
+  font-weight: 600;
+  border-radius: var(--veyra-radius);
+  padding: 4px 4px 4px 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .brandLink:hover .wordmark {
+    color: var(--veyra-accent);
+  }
+}
+
+.brandLink:active .wordmark {
+  color: var(--veyra-accent);
+}
+
+.wordmark {
+  font-family: var(--veyra-font-sans);
+  font-size: 20px;
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  transition: color 140ms var(--veyra-ease);
+}
+
+.slash {
+  color: var(--veyra-divider);
+  font-size: 16px;
+  user-select: none;
+}
+
+.section {
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--veyra-ink);
+  font-weight: 500;
+}
+
+.modeMeta {
+  font-family: var(--veyra-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--veyra-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.main {
+  width: min(var(--veyra-max-width), calc(100% - 32px));
+  margin: 0 auto;
+  padding: 40px 0 max(48px, env(safe-area-inset-bottom));
+  flex: 1 0 auto;
+  min-width: 0;
+}
+
+.main:focus {
+  outline: none;
+}
+
+@media (min-width: 641px) {
+  .nav,
+  .main {
+    width: min(var(--veyra-max-width), 92%);
+  }
+}
+
+@media (max-width: 640px) {
+  .brandLink {
+    min-height: 44px;
+  }
+
+  .modeMeta {
+    width: 100%;
+    padding-bottom: 4px;
+  }
+
+  .main {
+    padding-top: 24px;
+    padding-bottom: max(32px, env(safe-area-inset-bottom));
+  }
+}

@@ -1,0 +1,198 @@
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+@import "@astryxdesign/theme-neutral/theme.css";
+
+:root {
+  /* Veyra DESIGN.md printed incident report tokens */
+  --veyra-canvas: #f8f8f4;
+  --veyra-paper: #ffffff;
+  --veyra-ink: #20221f;
+  --veyra-secondary: #565d57;
+  --veyra-divider: #dadcd5;
+  --veyra-track: #e9ebe6;
+  --veyra-hover-row: #f3f3ee;
+  --veyra-selected: #fbece5;
+
+  --veyra-accent: #ad371b;
+  --veyra-accent-hover: #8f2d16;
+  --veyra-success: #17634b;
+  --veyra-success-tint: #eef5ef;
+  --veyra-failure: #983324;
+  --veyra-focus: #215da0;
+
+  /* Typography */
+  --veyra-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --veyra-font-title: Georgia, "Times New Roman", serif;
+  --veyra-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+
+  /* Geometry & spacing (4, 8, 12, 16, 24, 32, 48px) */
+  --veyra-max-width: 1180px;
+  --veyra-radius: 5px;
+  --veyra-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Align Astryx neutral tokens with Veyra paper surface */
+  --color-background: var(--veyra-canvas);
+  --color-surface: var(--veyra-paper);
+  --color-text-primary: var(--veyra-ink);
+  --color-text-secondary: var(--veyra-secondary);
+  --color-border: var(--veyra-divider);
+  --color-accent: var(--veyra-accent);
+  --font-family-body: var(--veyra-font-sans);
+  --font-family-code: var(--veyra-font-mono);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: var(--veyra-canvas);
+  color: var(--veyra-ink);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--veyra-canvas);
+  color: var(--veyra-ink);
+  font-family: var(--veyra-font-sans);
+  font-size: 15px;
+  line-height: 1.533;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Visible 3px focus ring across every interactive control */
+:focus-visible {
+  outline: 3px solid var(--veyra-focus);
+  outline-offset: 3px;
+}
+
+/* Hairline fix-mobile: eliminate double-tap zoom delay and grey tap flash */
+a,
+button,
+[role="button"],
+input,
+select,
+textarea,
+summary,
+label {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Hairline fix-mobile: prevent iOS Safari auto-zoom on coarse pointers */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* Veyra wrapped Astryx Button classes (outside Astryx layers for clean overrides) */
+.veyra-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  height: auto;
+  padding: 8px 16px;
+  border-radius: var(--veyra-radius);
+  font-family: var(--veyra-font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition:
+    background-color 140ms var(--veyra-ease),
+    border-color 140ms var(--veyra-ease),
+    color 140ms var(--veyra-ease),
+    transform 100ms var(--veyra-ease);
+}
+
+.veyra-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.veyra-btn:disabled,
+.veyra-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.veyra-btn-primary {
+  background-color: var(--veyra-accent);
+  color: #ffffff;
+  border-color: var(--veyra-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .veyra-btn-primary:hover:not(:disabled) {
+    background-color: var(--veyra-accent-hover);
+    border-color: var(--veyra-accent-hover);
+  }
+}
+
+.veyra-btn-secondary {
+  background-color: var(--veyra-paper);
+  color: var(--veyra-ink);
+  border-color: var(--veyra-divider);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .veyra-btn-secondary:hover:not(:disabled) {
+    background-color: var(--veyra-hover-row);
+    border-color: var(--veyra-secondary);
+  }
+}
+
+.veyra-btn-quiet {
+  background-color: transparent;
+  color: var(--veyra-secondary);
+  border-color: transparent;
+  padding-inline: 12px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .veyra-btn-quiet:hover:not(:disabled) {
+    background-color: var(--veyra-hover-row);
+    color: var(--veyra-ink);
+  }
+}
+
+.veyra-btn-active {
+  background-color: var(--veyra-selected);
+  color: var(--veyra-accent);
+  border-color: var(--veyra-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .veyra-btn-active:hover:not(:disabled) {
+    background-color: #f6dfd4;
+    border-color: var(--veyra-accent-hover);
+  }
+}
+
+@media (pointer: coarse) {
+  .veyra-btn {
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
