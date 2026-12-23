@@ -1,0 +1,25 @@
+{
+  "name": "@veyra/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node ./dist/index.js"
+  },
+  "dependencies": {
+    "@veyra/contracts": "workspace:*",
+    "@veyra/db": "workspace:*",
+    "@veyra/provider-adapters": "workspace:*",
+    "fastify": "5.12.10",
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1"
+  }
+}
