@@ -1,0 +1,45 @@
+{
+  "name": "veyra",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Tomato's internal AI gateway and observability console",
+  "packageManager": "pnpm@10.12.1",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @veyra/admin dev",
+    "dev:demo": "pnpm --filter @veyra/admin dev:demo",
+    "dev:live": "pnpm --filter @veyra/admin dev:live",
+    "start:gateway": "pnpm --filter @veyra/gateway start",
+    "start:control-plane": "pnpm --filter @veyra/control-plane start",
+    "start:trace-worker": "pnpm --filter @veyra/trace-worker start",
+    "db:migrate": "pnpm --filter @veyra/db migrate",
+    "db:provision": "pnpm --filter @veyra/db provision",
+    "sim:local": "node scripts/sim-local.mjs",
+    "sim:03b": "node scripts/sim-03b.mjs",
+    "test:infra": "node tests/integration/infra-gate.mjs",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "build": "pnpm --filter @veyra/contracts build && pnpm --filter @veyra/db build && pnpm --filter @veyra/provider-adapters build && pnpm --filter @veyra/ui build && pnpm --filter @veyra/gateway build && pnpm --filter @veyra/trace-worker build && pnpm --filter @veyra/control-plane build && pnpm --filter @veyra/admin build"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.1",
+    "@playwright/test": "1.66.1",
+    "@testing-library/dom": "10.4.1",
+    "@testing-library/jest-dom": "6.6.3",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "eslint": "9.39.1",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "16.5.0",
+    "jsdom": "26.1.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2"
+  }
+}

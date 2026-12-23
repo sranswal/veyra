@@ -6,24 +6,174 @@ Product engineers should be able to trace a failed refund, replay it safely,
 compare a fix across models and promote a prompt without redeploying their app.
 Platform administrators manage keys, routing, privacy and spend across teams.
 
-**Status** · Repository scaffold. Services are planned and have no runtime yet.
+**Status** · Milestone 01 complete (console foundation). **Milestone 02 code
+implemented** (infra Compose, Drizzle migrations, provisioning CLI, OpenAI/Groq
+adapters, gateway, async Redis Streams trace worker, control-plane read API, and
+live console integration). Live verification against Docker PostgreSQL/Redis and
+real OpenAI/Groq API credentials remains **blocked / unverified** on this machine
+because Docker, PostgreSQL, Redis, and provider keys are not yet configured.
 
-## Service boundaries
+## Design handoff
+
+Open [the offline study](docs/study.html) in a browser and select R-4821.
+Read the [product decisions](docs/product.md), [interface specification](DESIGN.md)
+and [gateway contract](docs/contract.md) before implementing the next milestone.
+
+## Local setup & startup (Windows PowerShell)
+
+Requires **Node 24 LTS** and **pnpm 10.12.1** (pinned via `packageManager` in
+`package.json`). Use `npx.cmd` or `node` where PowerShell execution policy blocks
+`npm.ps1`.
+
+### 1. Install and configure environment
+
+```powershell
+npx.cmd -y pnpm@10.12.1 install
+Copy-Item .env.example .env
+# Populate VEYRA_KEY_PEPPER (random >= 16 chars), OPENAI_API_KEY, OPENAI_MODEL,
+# GROQ_API_KEY and GROQ_MODEL locally in .env (never commit .env).
+```
+
+### 2. Docker-independent local simulation (Milestone 03A · synthetic upstreams)
+
+Runs the real Fastify gateway, two controlled loopback HTTP synthetic upstreams,
+the real trace worker, and the real control-plane read API in-process with
+in-memory queue/store adapters. Forces primary failure via
+`X-Tomato-Chaos: fail-provider=openai`, verifies streamed fallback tool calling
+from Groq, confirms breaker isolation, and retrieves one request with two ordered
+attempts through `/api/requests/:id`.
+
+```powershell
+npx.cmd pnpm@10.12.1 build
+npx.cmd pnpm@10.12.1 sim:local
+npx.cmd pnpm@10.12.1 sim:03b
+
+# Optional: keep simulated gateway (:3001) + control-plane (:3002) running for live UI inspection
+node scripts/sim-local.mjs --serve
+# In a second terminal:
+npx.cmd pnpm@10.12.1 dev:live
+```
+
+These upstreams are explicitly labeled **synthetic** and do **not** count as
+real-provider inference or live Redis/PostgreSQL verification.
+
+### 3. Offline sample console (no Docker or API keys needed)
+
+```powershell
+npx.cmd pnpm@10.12.1 dev
+```
+
+Or preview the bundled demo build:
+
+```powershell
+npx.cmd pnpm@10.12.1 --filter @veyra/admin build:demo
+node apps/admin/node_modules/vite/bin/vite.js preview apps/admin --outDir dist-demo --host 127.0.0.1 --port 4173 --strictPort
+```
+
+Open `http://127.0.0.1:4173/` or `http://127.0.0.1:4173/requests/R-4821`.
+Sample-only query flags: `/?demoState=empty`, `/?demoState=error`,
+`/?demoState=loading`, `/requests/R-9999`.
+
+### 3. Live local stack (requires Docker Desktop + provider keys)
+
+```powershell
+# Start loopback-only PostgreSQL (pgvector) and Redis (AOF persistence)
+docker compose -f infra/docker-compose.yml up -d
+
+# Build workspace packages and services
+npx.cmd pnpm@10.12.1 build
+
+# Apply repeatable SQL schema migration
+npx.cmd pnpm@10.12.1 db:migrate
+
+# Provision two isolated teams ("support", "payments") and default route snapshots.
+# Raw keys are written ONLY to ignored .secrets/local-keys.json (never printed).
+npx.cmd pnpm@10.12.1 db:provision
+
+# Rotate a single team's key later (revokes prior active keys for that team)
+npx.cmd pnpm@10.12.1 db:provision --rotate support
+
+# Start backend services in separate PowerShell terminals (with .env loaded)
+npx.cmd pnpm@10.12.1 start:gateway        # http://127.0.0.1:3001
+npx.cmd pnpm@10.12.1 start:trace-worker   # consumes veyra:traces:v1
+npx.cmd pnpm@10.12.1 start:control-plane  # http://127.0.0.1:3002 (loopback dev auth)
+
+# Start the live console (same-origin Vite proxy /api -> control-plane)
+npx.cmd pnpm@10.12.1 dev:live
+```
+
+### 4. Opt-in real-provider smoke check & deferred infrastructure gate
+
+```powershell
+# Optional mode (skips cleanly when unconfigured)
+node tests/smoke/real-providers.mjs
+
+# Required gate (fails on missing config, dupes, missing [DONE], bad tool args, or wrong/leaked trace)
+$env:VEYRA_GATEWAY_URL="http://127.0.0.1:3001"
+$env:VEYRA_CONTROL_PLANE_URL="http://127.0.0.1:3002"
+$env:VEYRA_TEST_API_KEY="<key read privately from .secrets/local-keys.json>"
+node tests/smoke/real-providers.mjs --required
+
+# Deferred infrastructure gate (requires isolated PostgreSQL/pgvector + Redis test instances)
+$env:VEYRA_TEST_DATABASE_URL="postgres://veyra:veyra_local_dev@127.0.0.1:5432/veyra_test"
+$env:VEYRA_TEST_REDIS_URL="redis://127.0.0.1:6379"
+npx.cmd pnpm@10.12.1 test:infra
+```
+
+### 5. Safe shutdown
+
+Stop the Node processes with `Ctrl+C`, then stop local infrastructure (preserving
+volumes) or wipe volumes explicitly:
+
+```powershell
+docker compose -f infra/docker-compose.yml down
+# Optional full reset (deletes local database and Redis data):
+# docker compose -f infra/docker-compose.yml down -v
+```
+
+### Troubleshooting
+
+- **Missing Docker / Postgres / Redis**: `dev` and all deterministic tests run
+  without infrastructure; live gateway/worker/control-plane commands require
+  running PostgreSQL + Redis.
+- **No requests appearing in live console**: confirm `trace-worker` is running
+  and check `http://127.0.0.1:3001/healthz` for `tracePipeline.droppedCount` and
+  `pendingCount`. Click **Refresh** in the console after async ingestion.
+- **401 from control-plane**: ensure `CONTROL_PLANE_DEV_AUTH_ENABLED=true`,
+  `NODE_ENV` is not `production`, and requests arrive via loopback (`dev:live`
+  proxy).
+
+## Checks and tests (PowerShell)
+
+```powershell
+npx.cmd pnpm@10.12.1 typecheck
+npx.cmd pnpm@10.12.1 lint
+npx.cmd pnpm@10.12.1 test
+npx.cmd pnpm@10.12.1 build
+node scripts/verify-no-fixtures.mjs
+npx.cmd pnpm@10.12.1 --filter @veyra/admin build:demo
+.\node_modules\.bin\playwright.cmd test --reporter=list
+```
+
+## Workspace layout
 
 | Directory | Responsibility |
 | --- | --- |
-| services/gateway | Authenticate, enforce limits, redact, cache, route and stream responses |
-| services/control-plane | Manage team policies, keys, budgets, prompts and datasets |
-| apps/admin | Inspect traces, team spend, error rates and p50/p95 latency |
-| services/trace-worker | Consume queued redacted events and persist traces off the request path |
-| services/eval-runner | Compare prompt versions across models on accuracy, latency and INR cost |
-| apps/refund-agent | Resolve refunds against mock orders using only the gateway for inference |
-| tests | Exercise contracts, provider failures, isolation and concurrent streams |
+| apps/admin | Activity (`/`) and Request trace (`/requests/:id`) console (`dev`, `dev:demo`, `dev:live`) |
+| packages/contracts | Canonical lowercase provider IDs, runtime validators, trace event types, metrics & formatters |
+| packages/db | Drizzle schema, repeatable SQL migration (`0001_initial.sql`), HMAC key helpers, Postgres/memory stores, provisioning CLI |
+| packages/provider-adapters | OpenAI & Groq adapters, fragmented UTF-8 SSE parser, tool delta accumulator, normalized errors |
+| packages/ui | Astryx (`@astryxdesign/core` + `@astryxdesign/theme-neutral`) wrapper, design tokens, `VeyraMark`, `StatusMark` |
+| services/gateway | `POST /v1/chat/completions`, bearer auth, nested PII redaction, incremental SSE, nonblocking trace buffer |
+| services/trace-worker | Redis Streams consumer group, idempotent Postgres upsert, ACK after commit, stale-event reclaim |
+| services/control-plane | Team-scoped `GET /api/activity` & `GET /api/requests/:id`, loopback-only dev session |
+| infra | Loopback-only Docker Compose (`pgvector/pgvector:pg16`, `redis:7.4-alpine`) |
+| tests/e2e & tests/smoke | Playwright browser suite & opt-in real-provider smoke script |
 
-## First milestone
+## Implementation handoff
 
-Send a refund request through the gateway with a team key. Force the primary
-provider to fail, stream the fallback response and verify the redacted trace
-and usage charge. Repeat with a second team to check isolation.
-
-See [the gateway contract](docs/contract.md) before implementing a service.
+See [docs/antigravity-first.md](docs/antigravity-first.md),
+[docs/antigravity-second.md](docs/antigravity-second.md),
+[docs/architecture.md](docs/architecture.md),
+[docs/implementation-plan.md](docs/implementation-plan.md) and
+[docs/contract.md](docs/contract.md).

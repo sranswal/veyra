@@ -1,13 +1,21 @@
 .env
 .env.*
 !.env.example
+.secrets/
 *.pem
 *.key
 node_modules/
 .venv/
 __pycache__/
 dist/
+dist-demo/
+test-results/
+playwright-report/
 coverage/
 *.log
 *.sqlite*
+*.tsbuildinfo
 .DS_Store
+# Local third-party design skills
+.agents/skills/unslop/
+.agents/skills/fix-mobile/

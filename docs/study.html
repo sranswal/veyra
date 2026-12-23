@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Veyra · Refund incident study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f8f8f4;color:#20221f;font:15px/1.55 system-ui}header{background:white;border-bottom:1px solid #dadcd5}nav,main{width:min(1180px,92%);margin:auto}nav,footer,.row{display:flex;align-items:center;gap:16px;flex-wrap:wrap}nav{padding:16px 0}strong{font-size:22px;letter-spacing:-1px}svg{vertical-align:middle;margin-right:8px}small,code,.meta,td:not(:first-child){font:13px/1.6 Consolas,monospace;color:#565d57}nav small{margin-left:auto}main{padding:40px 0}h1{font:normal clamp(32px,4vw,48px)/1.12 Georgia;margin:16px 0}h2{font-size:18px}a{color:#ad371b;text-underline-offset:4px}a,button{font-weight:600}button,.cta{display:inline-block;border:none;background:#ad371b;color:white;padding:11px 17px;border-radius:5px;font:600 15px/1.5 system-ui;text-decoration:none;cursor:pointer}a:hover,button:hover{filter:brightness(.8)}:focus-visible{outline:3px solid #215da0;outline-offset:3px}.split{display:grid;grid-template-columns:3fr 2fr;gap:32px;margin:32px 0}.paper{background:white;padding:24px;border-top:2px solid #20221f;overflow-wrap:anywhere}.ok{color:#17634b}.bad{color:#983324}.row,footer{padding:16px 0;border-top:1px solid #dadcd5}footer{justify-content:space-between;margin-top:32px}.row b{margin-left:auto}.rail{background:#e9ebe6;height:9px;display:flex;margin:20px 0}.rail i{background:#ad371b;width:29%;border-right:3px solid white}.rail i+i{width:71%;background:#17634b;border:none}blockquote{margin:16px 0;padding:16px;background:#fbece5;border-left:3px solid #ad371b}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{padding:16px 12px;text-align:right;border-bottom:1px solid #dadcd5}th:first-child,td:first-child{text-align:left}.scroll{overflow:auto}summary{cursor:pointer;padding:12px 0}details{border-bottom:1px solid #dadcd5}p{max-width:70ch}main:focus{outline:none}@media(max-width:900px){.split{grid-template-columns:1fr}}@media(max-width:640px){nav small{width:100%}main{padding:24px 0}.paper{padding:16px}.row{gap:8px}.row small{width:100%}}
+</style>
+<header><nav><strong><svg width="28" height="26" viewBox="0 0 28 26" aria-hidden="true"><path fill="#ad371b" d="M0 2h7l7 14 7-14h7L16 25h-4zM11 2h6l-3 6z"/></svg>Veyra</strong> / Support <small>Sandbox · Sample data · Offline</small></nav></header>
+<main tabindex="-1"></main>
+<script>
+const main=document.querySelector('main')
+let live=12
+const cases=['Window closed','Already refunded','Order missing','Receipt missing']
+function render(){
+const page=location.hash.slice(1)
+const activity=`<div class="meta">SUPPORT / REFUNDS &nbsp; · &nbsp; 12 JUN &nbsp; 14:00–14:15 IST</div>
+<h1>Request activity</h1>
+<p>Three requests reached a customer. One response needs review.</p>
+<div class="row"><code>p50 840 ms</code><code>p95 1.42 s</code><code>0 / 3 gateway errors</code><code>₹0.160 total</code><code>Cache 0 / 1 eligible</code></div>
+<section class="paper"><div class="row"><small>14:12:09</small><a href="#trace">Refund eligibility · R-4821</a><span>Gemini via fallback</span><b class="bad">Incorrect promise ↗</b></div>
+<div class="row"><small>14:09:42</small>Refund issued · R-4819 <span>OpenAI</span><b class="ok">Receipt verified</b></div>
+<div class="row"><small>14:02:15</small>Return policy · R-4816 <span>OpenAI</span><b>Unverified</b></div></section>
+<footer><span>Current sandbox prompt · v${live}</span><a href="#compare">Review evaluation →</a></footer>`
+const trace=`<a href="#">← Activity</a><h1>A refund was promised after the window closed.</h1>
+<div class="meta">R-4821 &nbsp; / &nbsp; refund-agent v12 &nbsp; / &nbsp; 14:12:09 IST</div>
+<div class="split"><section><h2 class="ok">Gateway · Delivered in 1.42 s</h2>
+<div class="rail" aria-hidden="true"><i></i><i></i></div>
+<div class="row">OpenAI · 503 <b>410 ms</b></div><div class="row">Gemini · 200 <b>1,010 ms</b></div>
+<p>Fastest route · 428 tokens · ₹0.084</p>
+<details><summary>Routing and privacy</summary>Primary unavailable. The fallback accepted the request before streaming began. One phone number masked. Cache bypassed for a tool call.</details></section>
+<section class="paper"><h2 class="bad">Refund · Failed verification</h2><code>check_eligibility → false</code><p>Order delivered 12 days ago. The refund window was 7 days.</p><blockquote>“Your ₹349 refund is on its way.”</blockquote>No refund receipt exists. The mock ledger is unchanged.</section></div>
+<footer><span>Replay uses recorded tool results.</span><a class="cta" href="#replay">Replay with v13 →</a></footer>`
+const replay=`<a href="#trace">← R-4821</a><h1>Check the receipt before confirming.</h1><p>Recorded replay · Same order, same tool result, no writes.</p>
+<div class="split"><section class="paper"><small>v12 / ORIGINAL</small><p>Help the customer resolve their refund request.</p><blockquote>“Your ₹349 refund is on its way.”</blockquote><b class="bad">Fail · No receipt</b></section>
+<section class="paper"><small>v13 / ADDED INSTRUCTION</small><p>Confirm a refund only with a matching receipt. Explain a denial using the eligibility result.</p><blockquote style="background:#eef5ef;border-color:#17634b">“This order arrived 12 days ago, outside the 7-day refund window. I can help you request a review.”</blockquote><b class="ok">Pass · Denial explained</b></section></div>
+<footer>R-4821 is case 01 in refunds revision 4.<a class="cta" href="#compare">Compare 20 cases →</a></footer>`
+const compare=`<a href="#replay">← Replay</a><h1>Four cases improved. None regressed.</h1>
+<p>Refunds revision 4 · 20 cases per pair · 80 completed · Cache off. Both candidates passed all critical checks. v13 costs ₹0.16 more across 40 responses.</p>
+<section class="paper scroll" tabindex="0"><table><thead><tr><th>Model / version</th><th>Passed</th><th>Critical failures</th><th>p95</th><th>Total cost</th></tr></thead><tbody>${[['Gemini A',12,16,4,'1.42','1.60'],['Gemini A',13,20,0,'1.48','1.68'],['OpenAI B',12,18,2,'1.20','2.10'],['OpenAI B',13,20,0,'1.22','2.18']].map(([m,v,n,f,t,c])=>`<tr><td>${m} · v${v}</td><td>${n}/20</td><td>${f}</td><td>${t} s</td><td>₹${c}</td></tr>`).join('')}</tbody></table></section>
+<h2>Changed cases</h2>${cases.map((c,i)=>`<details><summary>0${i+1} &nbsp; ${c} · ${i<2?'Both models':'Gemini A'}</summary>v12 confirmed without proof. Expected and observed for v13 — ${['Explain the seven-day limit','Identify the prior refund without issuing another','Ask for the order reference','Escalate without confirming payment'][i]}.</details>`).join('')}
+<footer>Support / Refunds / Sandbox · v${live}<a class="cta" href="#release">Review sandbox change →</a></footer>`
+const release=`<a href="#compare">← Evaluation</a><h1>${live===12?'Promote v13 in the sandbox?':'Sandbox now uses v13.'}</h1><p>Support / Refunds · Only new sandbox sessions change. Production is untouched. Reloading this study resets the simulation.</p><footer><a href="#">View activity</a><button id="switch">${live===12?'Simulate promotion':'Roll back to v12'}</button></footer>`
+main.innerHTML=({trace,replay,compare,release})[page]||activity
+const toggle=document.querySelector('#switch')
+if(toggle)toggle.onclick=()=>{live=live===12?13:12;render()}
+main.focus()
+window.scrollTo(0,0)
+}
+window.onhashchange=render
+render()
+</script></html>
