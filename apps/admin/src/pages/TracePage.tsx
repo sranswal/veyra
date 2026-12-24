@@ -9,21 +9,35 @@ import {
   formatInrFromMicro,
   formatInteger,
   providerDisplayName,
+  type WorkspaceSession,
 } from "@veyra/contracts";
 import { StatusMark, VeyraButton } from "@veyra/ui";
 import { AppShell } from "../components/AppShell.js";
-import { type ActivityRepository } from "../data/repository.js";
+import {
+  type ActivityRepository,
+  type SimulationPersonaOption,
+} from "../data/repository.js";
 import styles from "./TracePage.module.css";
 
 interface TracePageProps {
   repository: ActivityRepository;
+  session?: WorkspaceSession | null;
+  personas?: readonly SimulationPersonaOption[];
+  onPersonaSelect?: (personaId: string) => void;
+  onLogout?: () => void;
 }
 
 interface TraceLocationState {
   backSearch?: string;
 }
 
-export function TracePage({ repository }: TracePageProps) {
+export function TracePage({
+  repository,
+  session,
+  personas,
+  onPersonaSelect,
+  onLogout,
+}: TracePageProps) {
   const { id = "" } = useParams<{ id: string }>();
   const location = useLocation();
   const state = location.state as TraceLocationState | null;
@@ -51,7 +65,7 @@ export function TracePage({ repository }: TracePageProps) {
         : "API not configured";
 
   const backTarget = {
-    pathname: "/",
+    pathname: backSearch.includes("returnTo=") || backSearch.includes("from=") ? "/activity" : "/",
     search: backSearch,
   };
 
@@ -211,6 +225,42 @@ export function TracePage({ repository }: TracePageProps) {
         : "Usage pending"
       : `${formatInteger(trace.totalTokens)} tokens`;
 
+  const formatSchemaStatus = (status: typeof trace.schemaValidationStatus): string => {
+    switch (status) {
+      case "valid":
+        return "Valid on first pass";
+      case "invalid_repaired":
+        return "Invalid · Repaired";
+      case "invalid_failed":
+        return "Invalid · Repair failed";
+      case "refused":
+        return "Refused (no repair)";
+      case "interrupted":
+        return "Interrupted before validation";
+      case "skipped_error":
+        return "Skipped";
+      default:
+        return "Not requested";
+    }
+  };
+
+  const formatAttemptRole = (
+    att: (typeof trace.attempts)[number],
+  ): string => {
+    const tags: string[] = [];
+    if (att.attemptKind === "repair") {
+      tags.push("schema repair");
+    } else if (att.attemptKind === "retry") {
+      tags.push("transport retry");
+    } else if (att.attemptKind === "fallback" || att.isFallback) {
+      tags.push("fallback");
+    }
+    if (att.synthetic) {
+      tags.push("synthetic chaos");
+    }
+    return tags.length > 0 ? ` (${tags.join(", ")})` : "";
+  };
+
   const costSummary =
     trace.costStatus === "unpriced"
       ? "Unpriced"
@@ -221,7 +271,15 @@ export function TracePage({ repository }: TracePageProps) {
           : formatInrFromMicro(trace.costMicroInr);
 
   return (
-    <AppShell sectionLabel={trace.team} modeBadge={modeBadge}>
+    <AppShell
+      sectionLabel={trace.team}
+      modeBadge={modeBadge}
+      session={session ?? null}
+      {...(personas ? { personas } : {})}
+      {...(onPersonaSelect ? { onPersonaSelect } : {})}
+      {...(onLogout ? { onLogout } : {})}
+      showSubnav={Boolean(session?.capabilities.canViewOverview)}
+    >
       <Link
         to={backTarget}
         state={{ restoreTraceId: trace.id }}
@@ -308,8 +366,7 @@ export function TracePage({ repository }: TracePageProps) {
                     <span className={styles.attemptMain}>
                       <span>
                         {providerDisplayName(att.provider)} · {att.statusCode}
-                        {att.synthetic ? " (synthetic chaos)" : ""}
-                        {att.isFallback ? " (fallback)" : ""}
+                        {formatAttemptRole(att)}
                       </span>
                       <span className={styles.attemptModel}>{att.model}</span>
                     </span>
@@ -353,6 +410,41 @@ export function TracePage({ repository }: TracePageProps) {
               <div className={styles.factCell}>
                 <dt className={styles.factLabel}>Limit reset</dt>
                 <dd className={styles.factValue}>{trace.limitResetAtIso}</dd>
+              </div>
+            ) : null}
+            {trace.policyDecision ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Policy</dt>
+                <dd className={styles.factValue}>
+                  {trace.policyDecision === "blocked_topic"
+                    ? `Blocked (${trace.policyCode ?? "blocked_topic_policy"})`
+                    : "Allowed"}
+                </dd>
+              </div>
+            ) : null}
+            {trace.schemaValidationStatus &&
+            trace.schemaValidationStatus !== "not_requested" ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Schema validation</dt>
+                <dd className={styles.factValue}>
+                  {formatSchemaStatus(trace.schemaValidationStatus)}
+                </dd>
+              </div>
+            ) : null}
+            {trace.repairAttempted ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Repair attempt</dt>
+                <dd className={styles.factValue}>
+                  {trace.repairDurationMs !== null &&
+                  trace.repairDurationMs !== undefined
+                    ? formatDurationMs(trace.repairDurationMs)
+                    : "—"}
+                  {" · "}
+                  {trace.repairCostMicroInr !== null &&
+                  trace.repairCostMicroInr !== undefined
+                    ? formatInrFromMicro(trace.repairCostMicroInr)
+                    : "Usage pending"}
+                </dd>
               </div>
             ) : null}
           </dl>
@@ -416,9 +508,12 @@ export function TracePage({ repository }: TracePageProps) {
             <>
               <p className={styles.evidenceText}>{trace.outcomeSummary}</p>
               <p className={styles.ledgerStatus}>
-                {trace.gatewayStatus === "delivered"
-                  ? "Gateway transport succeeded, but no downstream tool receipt or automated assertion verifies business correctness for this request."
-                  : "No downstream business outcome assertion is attached to this failed or interrupted request."}
+                {trace.schemaValidationStatus === "valid" ||
+                trace.schemaValidationStatus === "invalid_repaired"
+                  ? "JSON schema validation passed, but a valid schema alone does not prove business correctness without an application assertion or tool receipt."
+                  : trace.gatewayStatus === "delivered"
+                    ? "Gateway transport succeeded, but no downstream tool receipt or automated assertion verifies business correctness for this request."
+                    : "No downstream business outcome assertion is attached to this failed or interrupted request."}
               </p>
             </>
           )}

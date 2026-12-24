@@ -16,13 +16,18 @@ import {
   formatInrFromMicro,
   formatInteger,
   providerDisplayName,
+  type ActivityOutcomeFilter,
   type ActivityStatusFilter,
   type ProviderId,
   type TraceRecord,
+  type WorkspaceSession,
 } from "@veyra/contracts";
 import { StatusMark, VeyraButton, type StatusTone } from "@veyra/ui";
 import { AppShell } from "../components/AppShell.js";
-import { type ActivityRepository } from "../data/repository.js";
+import {
+  type ActivityRepository,
+  type SimulationPersonaOption,
+} from "../data/repository.js";
 import {
   hasActiveFilter,
   parseActivityFilter,
@@ -33,6 +38,10 @@ import styles from "./ActivityPage.module.css";
 
 interface ActivityPageProps {
   repository: ActivityRepository;
+  session?: WorkspaceSession | null;
+  personas?: readonly SimulationPersonaOption[];
+  onPersonaSelect?: (personaId: string) => void;
+  onLogout?: () => void;
 }
 
 interface ActivityLocationState {
@@ -69,7 +78,13 @@ function verdictTone(row: TraceRecord): StatusTone {
   }
 }
 
-export function ActivityPage({ repository }: ActivityPageProps) {
+export function ActivityPage({
+  repository,
+  session,
+  personas,
+  onPersonaSelect,
+  onLogout,
+}: ActivityPageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const locationState = location.state as ActivityLocationState | null;
@@ -82,10 +97,36 @@ export function ActivityPage({ repository }: ActivityPageProps) {
   // Strictly ignore demoState in live and unconfigured modes.
   const demoState =
     repository.mode === "sample" ? parseDemoState(searchParams) : "default";
+  const teamParam = searchParams.get("team");
+  const fromParam = searchParams.get("from");
+  const toParam = searchParams.get("to");
+  const cursorParam = searchParams.get("cursor");
+  const outcomeParam =
+    (searchParams.get("outcome") as ActivityOutcomeFilter | null) ?? "all";
+  const returnTo = searchParams.get("returnTo");
 
   const query = useQuery({
-    queryKey: ["activity", repository.mode, demoState],
-    queryFn: ({ signal }) => repository.getActivity({ demoState, signal }),
+    queryKey: [
+      "activity",
+      repository.mode,
+      demoState,
+      session?.userId ?? "anon",
+      teamParam ?? "default",
+      fromParam ?? "",
+      toParam ?? "",
+      cursorParam ?? "",
+      outcomeParam,
+    ],
+    queryFn: ({ signal }) =>
+      repository.getActivity({
+        demoState,
+        signal,
+        ...(teamParam ? { team: teamParam } : {}),
+        ...(fromParam ? { from: fromParam } : {}),
+        ...(toParam ? { to: toParam } : {}),
+        ...(cursorParam ? { cursor: cursorParam } : {}),
+        ...(outcomeParam !== "all" ? { outcome: outcomeParam } : {}),
+      }),
     placeholderData: (previousData) => previousData,
     retry: false,
   });
@@ -184,6 +225,9 @@ export function ActivityPage({ repository }: ActivityPageProps) {
               </span>
               <span className={styles.requestId}>{row.original.id}</span>
             </Link>
+            {teamParam === "all" && row.original.team ? (
+              <span className={styles.fallbackTag}> · {row.original.team}</span>
+            ) : null}
           </div>
         ),
       },
@@ -197,6 +241,13 @@ export function ActivityPage({ repository }: ActivityPageProps) {
               : "No attempt"}
             {row.original.usedFallback ? (
               <span className={styles.fallbackTag}> via fallback</span>
+            ) : null}
+            {row.original.policyDecision === "blocked_topic" ? (
+              <span className={styles.fallbackTag}> · policy blocked</span>
+            ) : row.original.schemaValidationStatus === "invalid_repaired" ? (
+              <span className={styles.fallbackTag}> · repaired</span>
+            ) : row.original.schemaValidationStatus === "invalid_failed" ? (
+              <span className={styles.fallbackTag}> · schema failed</span>
             ) : null}
           </span>
         ),
@@ -225,7 +276,7 @@ export function ActivityPage({ repository }: ActivityPageProps) {
         ),
       },
     ],
-    [backSearch],
+    [backSearch, teamParam],
   );
 
   const table = useReactTable({
@@ -277,7 +328,19 @@ export function ActivityPage({ repository }: ActivityPageProps) {
     <AppShell
       sectionLabel={windowData?.teamLabel ?? "Support"}
       modeBadge={modeBadge}
+      session={session ?? null}
+      {...(personas ? { personas } : {})}
+      {...(onPersonaSelect ? { onPersonaSelect } : {})}
+      {...(onLogout ? { onLogout } : {})}
+      showSubnav={Boolean(session?.capabilities.canViewOverview)}
     >
+      {returnTo && returnTo.startsWith("/") ? (
+        <div style={{ marginBottom: "12px" }}>
+          <Link to={returnTo} className={styles.requestLink}>
+            ← Back to overview
+          </Link>
+        </div>
+      ) : null}
       <div className={styles.eyebrow}>
         {windowData
           ? `${windowData.teamLabel} / ${windowData.routeLabel} · ${windowData.intervalLabel}`
@@ -616,6 +679,13 @@ export function ActivityPage({ repository }: ActivityPageProps) {
                             ? providerDisplayName(req.finalProvider)
                             : "No attempt"}
                           {req.usedFallback ? " via fallback" : ""}
+                          {req.policyDecision === "blocked_topic"
+                            ? " · policy blocked"
+                            : req.schemaValidationStatus === "invalid_repaired"
+                              ? " · repaired"
+                              : req.schemaValidationStatus === "invalid_failed"
+                                ? " · schema failed"
+                                : ""}
                         </span>
                         <span>{formatDuration(req.totalDurationMs)}</span>
                         <span>{formatCostCell(req)}</span>
@@ -675,6 +745,17 @@ export function ActivityPage({ repository }: ActivityPageProps) {
             <span className={styles.footerNote}>
               {windowData?.coverageLabel ?? "Async trace ingestion"}
             </span>
+            {windowData?.nextCursor ? (
+              <VeyraButton
+                label="Next page"
+                variant="secondary"
+                onClick={() => {
+                  const next = new URLSearchParams(searchParams);
+                  next.set("cursor", windowData.nextCursor ?? "");
+                  setSearchParams(next, { replace: false });
+                }}
+              />
+            ) : null}
           </footer>
         </>
       )}
