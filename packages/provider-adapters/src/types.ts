@@ -25,6 +25,8 @@ export interface NormalizedUpstreamError {
   message: string;
   outcome: "transient_error" | "timeout" | "client_error";
   retryAfterMs?: number | null;
+  /** True when failure occurred after possible HTTP dispatch (timeout, network loss, unreadable 2xx body). */
+  uncertainAfterDispatch?: boolean;
 }
 
 export type AdapterCallResult =

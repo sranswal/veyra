@@ -1,7 +1,14 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
-import { createPostgresTraceStore, loadRootEnv, type TeamRecord } from "@veyra/db";
+import {
+  createPostgresOverviewStore,
+  createPostgresTeamAdminStore,
+  createPostgresTraceStore,
+  loadRootEnv,
+  type TeamRecord,
+} from "@veyra/db";
+import { createPostgresSessionStore } from "./auth.js";
 import {
   buildControlPlaneServer,
   createLoopbackDevSessionResolver,
@@ -16,6 +23,10 @@ async function main() {
       "CONTROL_PLANE_PORT",
       "CONTROL_PLANE_DEV_AUTH_ENABLED",
       "CONTROL_PLANE_DEV_TEAM_SLUG",
+      "VEYRA_KEY_PEPPER",
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
+      "GITHUB_OAUTH_REDIRECT_URI",
     ],
   });
   const databaseUrl = process.env.DATABASE_URL;
@@ -29,19 +40,42 @@ async function main() {
 
   const pool = new Pool({ connectionString: databaseUrl });
   const store = createPostgresTraceStore(pool);
+  const overviewStore = createPostgresOverviewStore(pool);
+  const pepper = process.env.VEYRA_KEY_PEPPER;
+  const teamAdminStore =
+    pepper && pepper.length >= 16
+      ? createPostgresTeamAdminStore(pool, pepper)
+      : undefined;
+  const sessionStore = createPostgresSessionStore({
+    pool,
+    environment: isProduction ? "Production" : "Local",
+  });
 
   const lookupTeamBySlug = async (slug: string): Promise<TeamRecord | null> => {
-    const res = await pool.query<{
-      id: string;
-      slug: string;
-      name: string;
-      environment: string;
-    }>(
+    const res = await pool.query<TeamRecord>(
       `SELECT id, slug, name, environment FROM teams WHERE slug = $1 LIMIT 1`,
       [slug],
     );
     return res.rows[0] ?? null;
   };
+
+  const listAllTeams = async (): Promise<TeamRecord[]> => {
+    const res = await pool.query<TeamRecord>(
+      `SELECT id, slug, name, environment FROM teams ORDER BY name ASC`,
+    );
+    return res.rows;
+  };
+
+  const githubOAuth =
+    process.env.GITHUB_CLIENT_ID &&
+    process.env.GITHUB_CLIENT_SECRET &&
+    process.env.GITHUB_OAUTH_REDIRECT_URI
+      ? {
+          clientId: process.env.GITHUB_CLIENT_ID,
+          clientSecret: process.env.GITHUB_CLIENT_SECRET,
+          redirectUri: process.env.GITHUB_OAUTH_REDIRECT_URI,
+        }
+      : undefined;
 
   const sessionResolver = createLoopbackDevSessionResolver({
     enabled: devAuthEnabled,
@@ -50,7 +84,19 @@ async function main() {
     defaultSlug: devTeamSlug,
   });
 
-  const app = buildControlPlaneServer({ store, sessionResolver });
+  const app = buildControlPlaneServer({
+    store,
+    overviewStore,
+    ...(teamAdminStore ? { teamAdminStore } : {}),
+    sessionStore,
+    sessionResolver,
+    listAllTeams,
+    lookupTeamBySlug,
+    ...(githubOAuth ? { githubOAuth } : {}),
+    isProduction,
+    environmentLabel: isProduction ? "Production" : "Local",
+    isSimulated: false,
+  });
 
   const shutdown = async () => {
     await app.close();
@@ -61,7 +107,7 @@ async function main() {
 
   await app.listen({ host, port });
   console.log(
-    `Veyra control-plane listening on http://${host}:${port} (devAuth=${devAuthEnabled && !isProduction ? `loopback:${devTeamSlug}` : "disabled"})`,
+    `Veyra control-plane listening on http://${host}:${port} (devAuth=${devAuthEnabled && !isProduction ? `loopback:${devTeamSlug}` : "disabled"}, githubOAuth=${Boolean(githubOAuth)})`,
   );
 }
 

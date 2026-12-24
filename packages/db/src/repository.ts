@@ -3,16 +3,22 @@ import {
   formatIstTime,
   parseAndNormalizeTraceEvent,
   providerDisplayName,
+  type ActivityOutcomeFilter,
   type ActivityWindow,
   type AnyTraceEvent,
+  type AttemptKind,
+  type FinalValidationStatus,
+  type PolicyDecision,
   type ProviderAttempt,
   type ProviderId,
   type RedactionCategory,
   type RedactionSummaryItem,
+  type SchemaValidationStatus,
   type TraceEventV2,
   type TraceRecord,
 } from "@veyra/contracts";
 import type { Pool } from "pg";
+import { matchesOutcomeFilter, matchesProviderFilter } from "./overview.js";
 import type { AllowedModelEntry } from "./schema.js";
 
 export interface TeamRecord {
@@ -43,6 +49,11 @@ export interface TraceReadOptions {
   sinceIso?: string;
   untilIso?: string;
   limit?: number;
+  cursor?: string;
+  outcome?: ActivityOutcomeFilter;
+  provider?: ProviderId | "all";
+  providerMode?: "final" | "attempted";
+  sort?: "time_desc" | "duration_desc" | "cost_desc";
 }
 
 export interface TraceStore {
@@ -50,6 +61,10 @@ export interface TraceStore {
   listActivity(
     teamId: string,
     teamMeta: Pick<TeamRecord, "name" | "environment">,
+    options?: TraceReadOptions,
+  ): Promise<ActivityWindow>;
+  listActivityAcrossTeams?(
+    teams: readonly TeamRecord[],
     options?: TraceReadOptions,
   ): Promise<ActivityWindow>;
   getTrace(
@@ -130,7 +145,17 @@ export function traceEventToRecord(
     if (a.timeToFirstTokenMs !== null) {
       out.timeToFirstTokenMs = a.timeToFirstTokenMs;
     }
+    if (a.attemptKind) {
+      out.attemptKind = a.attemptKind;
+    }
     const notes: string[] = [];
+    if (a.attemptKind === "repair") {
+      notes.push("Schema repair attempt");
+    } else if (a.attemptKind === "retry") {
+      notes.push("Transport retry");
+    } else if (a.attemptKind === "fallback") {
+      notes.push("Provider fallback");
+    }
     if (a.synthetic) {
       notes.push("Synthetic fault injected");
     }
@@ -196,6 +221,7 @@ export function traceEventToRecord(
   const record: TraceRecord = {
     id: event.requestId,
     sessionId: event.requestId,
+    teamId: event.teamId,
     team: teamName,
     environment: toEnvironmentLabel(event.environment),
     route: event.route,
@@ -242,6 +268,33 @@ export function traceEventToRecord(
   if (event.limitResetAtIso !== undefined) {
     record.limitResetAtIso = event.limitResetAtIso;
   }
+  if (event.policyDecision !== undefined) {
+    record.policyDecision = event.policyDecision;
+  }
+  if (event.policyCode !== undefined) {
+    record.policyCode = event.policyCode;
+  }
+  if (event.schemaValidationStatus !== undefined) {
+    record.schemaValidationStatus = event.schemaValidationStatus;
+  }
+  if (event.repairAttempted !== undefined) {
+    record.repairAttempted = event.repairAttempted;
+  }
+  if (event.repairCostMicroInr !== undefined) {
+    record.repairCostMicroInr = event.repairCostMicroInr;
+  }
+  if (event.repairDurationMs !== undefined) {
+    record.repairDurationMs = event.repairDurationMs;
+  }
+  if (event.finalValidationStatus !== undefined) {
+    record.finalValidationStatus = event.finalValidationStatus;
+  }
+  if (event.routeKey !== undefined) {
+    record.routeKey = event.routeKey;
+  }
+  if (event.routeVersion !== undefined) {
+    record.routeVersion = event.routeVersion;
+  }
   return record;
 }
 
@@ -277,19 +330,51 @@ export function createMemoryTraceStore(): TraceStore {
           if (sinceMs !== null && Number.isFinite(sinceMs) && ts < sinceMs) {
             return false;
           }
-          if (untilMs !== null && Number.isFinite(untilMs) && ts > untilMs) {
+          if (untilMs !== null && Number.isFinite(untilMs) && ts >= untilMs) {
+            return false;
+          }
+          if (
+            options?.outcome &&
+            !matchesOutcomeFilter(ev, options.outcome)
+          ) {
+            return false;
+          }
+          if (
+            options?.provider &&
+            !matchesProviderFilter(
+              ev,
+              options.provider,
+              options.providerMode ?? "final",
+            )
+          ) {
             return false;
           }
           return true;
         })
-        .sort(
-          (a, b) =>
+        .sort((a, b) => {
+          if (options?.sort === "duration_desc") {
+            return (
+              b.totalDurationMs - a.totalDurationMs ||
+              b.startedAtIso.localeCompare(a.startedAtIso)
+            );
+          }
+          if (options?.sort === "cost_desc") {
+            return (
+              (b.costMicroInr ?? -1) - (a.costMicroInr ?? -1) ||
+              b.startedAtIso.localeCompare(a.startedAtIso)
+            );
+          }
+          return (
             b.startedAtIso.localeCompare(a.startedAtIso) ||
-            b.requestId.localeCompare(a.requestId),
-        );
+            b.requestId.localeCompare(a.requestId)
+          );
+        });
 
-      const isTruncated = filtered.length > limit;
-      const slice = filtered.slice(0, limit);
+      const offsetRaw = options?.cursor ? Number(options.cursor) : 0;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+      const isTruncated = filtered.length > offset + limit;
+      const slice = filtered.slice(offset, offset + limit);
+      const nextCursor = isTruncated ? String(offset + limit) : null;
       const providers = Array.from(
         new Set(
           slice
@@ -303,17 +388,105 @@ export function createMemoryTraceStore(): TraceStore {
         routeLabel: "Gateway",
         intervalLabel:
           slice.length > 0
-            ? `Latest ${slice.length} recorded`
+            ? `Showing ${offset + 1}–${offset + slice.length} of ${filtered.length}`
             : "Bounded local interval",
         environmentLabel: toEnvironmentLabel(teamMeta.environment),
         promptVersionLabel: null,
         availableProviders: providers,
         coverageLabel: isTruncated
-          ? `Showing latest ${limit} of ${filtered.length} recorded requests`
+          ? `Showing ${offset + 1}–${offset + slice.length} of ${filtered.length} recorded requests`
           : `Showing ${slice.length} recorded ${slice.length === 1 ? "request" : "requests"} · async trace ingestion`,
         isTruncated,
+        nextCursor,
+        totalCount: filtered.length,
         isSampleData: false,
         requests: slice.map((e) => traceEventToRecord(e, teamMeta.name)),
+        lastUpdatedIso: new Date().toISOString(),
+      });
+    },
+    listActivityAcrossTeams(teams, options) {
+      const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+      const offsetRaw = options?.cursor ? Number(options.cursor) : 0;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+      const teamNameById = new Map(teams.map((t) => [t.id, t.name]));
+      const sinceMs = options?.sinceIso ? Date.parse(options.sinceIso) : null;
+      const untilMs = options?.untilIso ? Date.parse(options.untilIso) : null;
+
+      const combined: TraceEventV2[] = [];
+      for (const t of teams) {
+        const teamMap = requestsByTeam.get(t.id);
+        if (!teamMap) continue;
+        for (const ev of teamMap.values()) {
+          const ts = Date.parse(ev.startedAtIso);
+          if (sinceMs !== null && Number.isFinite(sinceMs) && ts < sinceMs) continue;
+          if (untilMs !== null && Number.isFinite(untilMs) && ts >= untilMs) continue;
+          if (options?.outcome && !matchesOutcomeFilter(ev, options.outcome)) continue;
+          if (
+            options?.provider &&
+            !matchesProviderFilter(ev, options.provider, options.providerMode ?? "final")
+          ) {
+            continue;
+          }
+          combined.push(ev);
+        }
+      }
+
+      combined.sort((a, b) => {
+        if (options?.sort === "duration_desc") {
+          return (
+            b.totalDurationMs - a.totalDurationMs ||
+            b.startedAtIso.localeCompare(a.startedAtIso) ||
+            a.teamId.localeCompare(b.teamId) ||
+            b.requestId.localeCompare(a.requestId)
+          );
+        }
+        if (options?.sort === "cost_desc") {
+          return (
+            (b.costMicroInr ?? -1) - (a.costMicroInr ?? -1) ||
+            b.startedAtIso.localeCompare(a.startedAtIso) ||
+            a.teamId.localeCompare(b.teamId) ||
+            b.requestId.localeCompare(a.requestId)
+          );
+        }
+        return (
+          b.startedAtIso.localeCompare(a.startedAtIso) ||
+          a.teamId.localeCompare(b.teamId) ||
+          b.requestId.localeCompare(a.requestId)
+        );
+      });
+
+      const isTruncated = combined.length > offset + limit;
+      const slice = combined.slice(offset, offset + limit);
+      const nextCursor = isTruncated ? String(offset + limit) : null;
+      const providers = Array.from(
+        new Set(
+          slice
+            .map((e) => e.finalProvider)
+            .filter((p): p is ProviderId => p !== null),
+        ),
+      );
+      const envLabel = teams[0] ? toEnvironmentLabel(teams[0].environment) : "Local";
+
+      return Promise.resolve({
+        teamLabel: "All teams",
+        routeLabel: "Gateway",
+        intervalLabel:
+          slice.length > 0
+            ? `Showing ${offset + 1}–${offset + slice.length} of ${combined.length}`
+            : "Bounded local interval",
+        environmentLabel: envLabel,
+        promptVersionLabel: null,
+        availableProviders: providers,
+        coverageLabel: isTruncated
+          ? `Showing ${offset + 1}–${offset + slice.length} of ${combined.length} authorized requests`
+          : `Showing ${combined.length} authorized ${combined.length === 1 ? "request" : "requests"} · async trace ingestion`,
+        isTruncated,
+        nextCursor,
+        totalCount: combined.length,
+        isSampleData: false,
+        requests: slice.map((e) =>
+          traceEventToRecord(e, teamNameById.get(e.teamId) ?? e.teamSlug),
+        ),
         lastUpdatedIso: new Date().toISOString(),
       });
     },
@@ -331,6 +504,8 @@ interface TraceRequestRow {
   request_id: string;
   event_id: string;
   route: string;
+  route_key?: string | null;
+  route_version?: number | null;
   environment: string;
   requested_model: string;
   routing_policy: string;
@@ -354,6 +529,13 @@ interface TraceRequestRow {
   usage_pending: boolean;
   cost_status?: TraceEventV2["costStatus"];
   limit_reset_at?: Date | null;
+  policy_decision?: PolicyDecision | null;
+  policy_code?: string | null;
+  schema_validation_status?: SchemaValidationStatus | null;
+  repair_attempted?: boolean;
+  repair_cost_micro_inr?: number | null;
+  repair_duration_ms?: number | null;
+  final_validation_status?: FinalValidationStatus | null;
 }
 
 interface TraceAttemptRow {
@@ -368,6 +550,7 @@ interface TraceAttemptRow {
   time_to_first_token_ms: number | null;
   is_fallback: boolean;
   synthetic: boolean;
+  attempt_kind?: AttemptKind | null;
   outcome: ProviderAttempt["outcome"];
   error_code: string | null;
 }
@@ -387,6 +570,8 @@ function rowToTraceRecord(
     teamId: row.team_id,
     teamSlug: "",
     route: row.route,
+    ...(row.route_key !== undefined ? { routeKey: row.route_key } : {}),
+    ...(row.route_version !== undefined ? { routeVersion: row.route_version } : {}),
     environment: row.environment as TraceEventV2["environment"],
     requestedModel: row.requested_model,
     routingPolicy: row.routing_policy,
@@ -412,6 +597,23 @@ function rowToTraceRecord(
     ...(row.limit_reset_at !== undefined
       ? { limitResetAtIso: row.limit_reset_at ? row.limit_reset_at.toISOString() : null }
       : {}),
+    ...(row.policy_decision ? { policyDecision: row.policy_decision } : {}),
+    ...(row.policy_code !== undefined ? { policyCode: row.policy_code } : {}),
+    ...(row.schema_validation_status
+      ? { schemaValidationStatus: row.schema_validation_status }
+      : {}),
+    ...(row.repair_attempted !== undefined
+      ? { repairAttempted: row.repair_attempted }
+      : {}),
+    ...(row.repair_cost_micro_inr !== undefined
+      ? { repairCostMicroInr: row.repair_cost_micro_inr }
+      : {}),
+    ...(row.repair_duration_ms !== undefined
+      ? { repairDurationMs: row.repair_duration_ms }
+      : {}),
+    ...(row.final_validation_status
+      ? { finalValidationStatus: row.final_validation_status }
+      : {}),
     attempts: ordered.map((att) => ({
       attemptId: att.id,
       ordinal: att.ordinal,
@@ -424,6 +626,7 @@ function rowToTraceRecord(
       errorCode: att.error_code,
       isFallback: att.is_fallback,
       synthetic: att.synthetic,
+      ...(att.attempt_kind ? { attemptKind: att.attempt_kind } : {}),
     })),
   };
   return traceEventToRecord(ev, teamName);
@@ -443,14 +646,20 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             started_at, finished_at, total_duration_ms, gateway_status, finish_reason, error_code,
             streamed, cache_decision, cache_eligible, redaction_counts,
             prompt_tokens, completion_tokens, total_tokens, cost_micro_inr, usage_pending,
-            cost_status, limit_reset_at
+            cost_status, limit_reset_at,
+            policy_decision, policy_code, schema_validation_status,
+            repair_attempted, repair_cost_micro_inr, repair_duration_ms, final_validation_status,
+            route_key, route_version
           ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
             $11, $12, $13, $14, $15, $16,
             $17, $18, $19, $20::jsonb,
             $21, $22, $23, $24, $25,
-            $26, $27
+            $26, $27,
+            $28, $29, $30,
+            $31, $32, $33, $34,
+            $35, $36
           )
           ON CONFLICT (event_id) DO NOTHING
           RETURNING request_id`,
@@ -482,6 +691,15 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             event.usagePending,
             event.costStatus ?? (event.usagePending ? "pending" : event.costMicroInr === 0 ? "confirmed_zero" : "settled"),
             event.limitResetAtIso ?? null,
+            event.policyDecision ?? null,
+            event.policyCode ?? null,
+            event.schemaValidationStatus ?? null,
+            event.repairAttempted ?? false,
+            event.repairCostMicroInr ?? null,
+            event.repairDurationMs ?? null,
+            event.finalValidationStatus ?? null,
+            event.routeKey ?? null,
+            event.routeVersion ?? null,
           ],
         );
 
@@ -492,8 +710,8 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
               `INSERT INTO trace_attempts (
                 id, team_id, request_id, ordinal, provider, model,
                 status_code, duration_ms, time_to_first_token_ms,
-                is_fallback, synthetic, outcome, error_code
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                is_fallback, synthetic, attempt_kind, outcome, error_code
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
               ON CONFLICT (id) DO NOTHING`,
               [
                 attempt.attemptId,
@@ -509,6 +727,7 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
                   : null,
                 attempt.isFallback,
                 attempt.synthetic,
+                attempt.attemptKind ?? null,
                 attempt.outcome,
                 attempt.errorCode,
               ],
@@ -528,14 +747,50 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
 
     async listActivity(teamId, teamMeta, options) {
       const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+      const outcome = options?.outcome ?? "all";
+      const provider = options?.provider ?? "all";
+      const providerMode = options?.providerMode ?? "final";
+      const orderBy =
+        options?.sort === "duration_desc"
+          ? "total_duration_ms DESC, started_at DESC"
+          : options?.sort === "cost_desc"
+            ? "COALESCE(cost_micro_inr, -1) DESC, started_at DESC"
+            : "started_at DESC, request_id DESC";
       const res = await pool.query<TraceRequestRow>(
         `SELECT * FROM trace_requests
          WHERE team_id = $1
            AND ($2::timestamptz IS NULL OR started_at >= $2::timestamptz)
-           AND ($3::timestamptz IS NULL OR started_at <= $3::timestamptz)
-         ORDER BY started_at DESC, request_id DESC
+           AND ($3::timestamptz IS NULL OR started_at < $3::timestamptz)
+           AND (
+             $5::text = 'all'
+             OR ($5 = 'delivered_direct' AND gateway_status = 'delivered' AND used_fallback = false)
+             OR ($5 = 'recovered_fallback' AND gateway_status = 'delivered' AND used_fallback = true)
+             OR ($5 = 'failed_interrupted' AND gateway_status <> 'delivered')
+             OR ($5 = 'blocked_topic' AND (policy_decision = 'blocked_topic' OR error_code = 'blocked_topic_policy'))
+             OR ($5 = 'schema_repaired' AND schema_validation_status = 'invalid_repaired')
+             OR ($5 = 'schema_failed' AND schema_validation_status = 'invalid_failed')
+           )
+           AND (
+             $6::text = 'all'
+             OR ($7::text = 'final' AND final_provider = $6)
+             OR ($7::text = 'attempted' AND EXISTS (
+               SELECT 1 FROM trace_attempts ta
+               WHERE ta.team_id = trace_requests.team_id
+                 AND ta.request_id = trace_requests.request_id
+                 AND ta.provider = $6
+             ))
+           )
+         ORDER BY ${orderBy}
          LIMIT $4`,
-        [teamId, options?.sinceIso ?? null, options?.untilIso ?? null, limit + 1],
+        [
+          teamId,
+          options?.sinceIso ?? null,
+          options?.untilIso ?? null,
+          limit + 1,
+          outcome,
+          provider,
+          providerMode,
+        ],
       );
 
       const isTruncated = res.rows.length > limit;
@@ -587,6 +842,151 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
           ? `Showing latest ${limit} recorded requests (older rows truncated)`
           : `Showing ${records.length} recorded ${records.length === 1 ? "request" : "requests"} · async trace ingestion`,
         isTruncated,
+        isSampleData: false,
+        requests: records,
+        lastUpdatedIso: new Date().toISOString(),
+      };
+    },
+
+    async listActivityAcrossTeams(teams, options) {
+      const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+      const offsetRaw = options?.cursor ? Number(options.cursor) : 0;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+      const teamIds = teams.map((t) => t.id);
+      if (teamIds.length === 0) {
+        return {
+          teamLabel: "All teams",
+          routeLabel: "Gateway",
+          intervalLabel: "Bounded local interval",
+          environmentLabel: "Local",
+          promptVersionLabel: null,
+          availableProviders: [],
+          coverageLabel: "Showing 0 authorized requests",
+          isTruncated: false,
+          nextCursor: null,
+          totalCount: 0,
+          isSampleData: false,
+          requests: [],
+          lastUpdatedIso: new Date().toISOString(),
+        };
+      }
+      const teamNameById = new Map(teams.map((t) => [t.id, t.name]));
+      const outcome = options?.outcome ?? "all";
+      const provider = options?.provider ?? "all";
+      const providerMode = options?.providerMode ?? "final";
+      const orderBy =
+        options?.sort === "duration_desc"
+          ? "total_duration_ms DESC, started_at DESC, team_id ASC, request_id DESC"
+          : options?.sort === "cost_desc"
+            ? "COALESCE(cost_micro_inr, -1) DESC, started_at DESC, team_id ASC, request_id DESC"
+            : "started_at DESC, team_id ASC, request_id DESC";
+
+      const countRes = await pool.query<{ total: string }>(
+        `SELECT COUNT(*)::text AS total FROM trace_requests
+         WHERE team_id = ANY($1::text[])
+           AND ($2::timestamptz IS NULL OR started_at >= $2::timestamptz)
+           AND ($3::timestamptz IS NULL OR started_at < $3::timestamptz)
+           AND (
+             $4::text = 'all'
+             OR ($4 = 'delivered_direct' AND gateway_status = 'delivered' AND used_fallback = false)
+             OR ($4 = 'recovered_fallback' AND gateway_status = 'delivered' AND used_fallback = true)
+             OR ($4 = 'failed_interrupted' AND gateway_status <> 'delivered')
+             OR ($4 = 'blocked_topic' AND (policy_decision = 'blocked_topic' OR error_code = 'blocked_topic_policy'))
+             OR ($4 = 'schema_repaired' AND schema_validation_status = 'invalid_repaired')
+             OR ($4 = 'schema_failed' AND schema_validation_status = 'invalid_failed')
+           )
+           AND (
+             $5::text = 'all'
+             OR ($6::text = 'final' AND final_provider = $5)
+             OR ($6::text = 'attempted' AND EXISTS (
+               SELECT 1 FROM trace_attempts ta
+               WHERE ta.team_id = trace_requests.team_id
+                 AND ta.request_id = trace_requests.request_id
+                 AND ta.provider = $5
+             ))
+           )`,
+        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode],
+      );
+      const totalCount = Number(countRes.rows[0]?.total ?? 0);
+
+      const res = await pool.query<TraceRequestRow>(
+        `SELECT * FROM trace_requests
+         WHERE team_id = ANY($1::text[])
+           AND ($2::timestamptz IS NULL OR started_at >= $2::timestamptz)
+           AND ($3::timestamptz IS NULL OR started_at < $3::timestamptz)
+           AND (
+             $4::text = 'all'
+             OR ($4 = 'delivered_direct' AND gateway_status = 'delivered' AND used_fallback = false)
+             OR ($4 = 'recovered_fallback' AND gateway_status = 'delivered' AND used_fallback = true)
+             OR ($4 = 'failed_interrupted' AND gateway_status <> 'delivered')
+             OR ($4 = 'blocked_topic' AND (policy_decision = 'blocked_topic' OR error_code = 'blocked_topic_policy'))
+             OR ($4 = 'schema_repaired' AND schema_validation_status = 'invalid_repaired')
+             OR ($4 = 'schema_failed' AND schema_validation_status = 'invalid_failed')
+           )
+           AND (
+             $5::text = 'all'
+             OR ($6::text = 'final' AND final_provider = $5)
+             OR ($6::text = 'attempted' AND EXISTS (
+               SELECT 1 FROM trace_attempts ta
+               WHERE ta.team_id = trace_requests.team_id
+                 AND ta.request_id = trace_requests.request_id
+                 AND ta.provider = $5
+             ))
+           )
+         ORDER BY ${orderBy}
+         LIMIT $7 OFFSET $8`,
+        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode, limit + 1, offset],
+      );
+
+      const isTruncated = res.rows.length > limit;
+      const rows = res.rows.slice(0, limit);
+      const attemptsByKey = new Map<string, TraceAttemptRow[]>();
+      if (rows.length > 0) {
+        const reqIds = Array.from(new Set(rows.map((r) => r.request_id)));
+        const attRes = await pool.query<TraceAttemptRow>(
+          `SELECT * FROM trace_attempts
+           WHERE team_id = ANY($1::text[]) AND request_id = ANY($2::text[])
+           ORDER BY ordinal ASC, id ASC`,
+          [teamIds, reqIds],
+        );
+        for (const att of attRes.rows) {
+          const k = `${att.team_id}:${att.request_id}`;
+          const list = attemptsByKey.get(k) ?? [];
+          list.push(att);
+          attemptsByKey.set(k, list);
+        }
+      }
+
+      const records = rows.map((row) =>
+        rowToTraceRecord(
+          row,
+          attemptsByKey.get(`${row.team_id}:${row.request_id}`) ?? [],
+          teamNameById.get(row.team_id) ?? row.team_id,
+        ),
+      );
+      const providers = Array.from(
+        new Set(
+          records
+            .map((r) => r.finalProvider)
+            .filter((p): p is ProviderId => p !== null),
+        ),
+      );
+      return {
+        teamLabel: "All teams",
+        routeLabel: "Gateway",
+        intervalLabel:
+          records.length > 0
+            ? `Showing ${offset + 1}–${offset + records.length} of ${totalCount}`
+            : "Bounded local interval",
+        environmentLabel: teams[0] ? toEnvironmentLabel(teams[0].environment) : "Local",
+        promptVersionLabel: null,
+        availableProviders: providers,
+        coverageLabel: isTruncated
+          ? `Showing ${offset + 1}–${offset + records.length} of ${totalCount} authorized requests`
+          : `Showing ${totalCount} authorized ${totalCount === 1 ? "request" : "requests"} · async trace ingestion`,
+        isTruncated,
+        nextCursor: isTruncated ? String(offset + limit) : null,
+        totalCount,
         isSampleData: false,
         requests: records,
         lastUpdatedIso: new Date().toISOString(),

@@ -1,13 +1,17 @@
 import type {
   ActivityWindow,
+  AttemptKind,
   CacheDecision,
   CostStatus,
+  FinalValidationStatus,
   GatewayStatus,
   OutcomeVerdict,
+  PolicyDecision,
   ProviderAttempt,
   ProviderId,
   RedactionCategory,
   RedactionSummaryItem,
+  SchemaValidationStatus,
   ToolEvidence,
   TraceEventAttempt,
   TraceEventV1,
@@ -45,6 +49,30 @@ const COST_STATUSES = new Set<CostStatus>([
   "pending",
   "unpriced",
   "confirmed_zero",
+]);
+const ATTEMPT_KINDS = new Set<AttemptKind>([
+  "primary",
+  "retry",
+  "fallback",
+  "repair",
+]);
+const POLICY_DECISIONS = new Set<PolicyDecision>(["allowed", "blocked_topic"]);
+const SCHEMA_VALIDATION_STATUSES = new Set<SchemaValidationStatus>([
+  "not_requested",
+  "valid",
+  "invalid_repaired",
+  "invalid_failed",
+  "refused",
+  "interrupted",
+  "skipped_error",
+]);
+const FINAL_VALIDATION_STATUSES = new Set<FinalValidationStatus>([
+  "not_requested",
+  "valid",
+  "invalid",
+  "refused",
+  "interrupted",
+  "skipped",
 ]);
 const GATEWAY_STATUSES = new Set<GatewayStatus>([
   "delivered",
@@ -113,6 +141,9 @@ function parseAttempt(value: unknown): ProviderAttempt | null {
   };
   if (isFiniteNumber(value.ordinal)) {
     out.ordinal = value.ordinal;
+  }
+  if (isString(value.attemptKind) && ATTEMPT_KINDS.has(value.attemptKind as AttemptKind)) {
+    out.attemptKind = value.attemptKind as AttemptKind;
   }
   if (isBoolean(value.synthetic)) {
     out.synthetic = value.synthetic;
@@ -283,6 +314,51 @@ export function parseTraceRecord(value: unknown): TraceRecord | null {
   if (isNullableString(value.limitResetAtIso)) {
     record.limitResetAtIso = value.limitResetAtIso;
   }
+  if (
+    isString(value.policyDecision) &&
+    POLICY_DECISIONS.has(value.policyDecision as PolicyDecision)
+  ) {
+    record.policyDecision = value.policyDecision as PolicyDecision;
+  }
+  if (isNullableString(value.policyCode)) {
+    record.policyCode = value.policyCode;
+  }
+  if (
+    isString(value.schemaValidationStatus) &&
+    SCHEMA_VALIDATION_STATUSES.has(
+      value.schemaValidationStatus as SchemaValidationStatus,
+    )
+  ) {
+    record.schemaValidationStatus =
+      value.schemaValidationStatus as SchemaValidationStatus;
+  }
+  if (isBoolean(value.repairAttempted)) {
+    record.repairAttempted = value.repairAttempted;
+  }
+  if (isNullableNumber(value.repairCostMicroInr)) {
+    record.repairCostMicroInr = value.repairCostMicroInr;
+  }
+  if (isNullableNumber(value.repairDurationMs)) {
+    record.repairDurationMs = value.repairDurationMs;
+  }
+  if (
+    isString(value.finalValidationStatus) &&
+    FINAL_VALIDATION_STATUSES.has(
+      value.finalValidationStatus as FinalValidationStatus,
+    )
+  ) {
+    record.finalValidationStatus =
+      value.finalValidationStatus as FinalValidationStatus;
+  }
+  if (isString(value.teamId)) {
+    record.teamId = value.teamId;
+  }
+  if (isNullableString(value.routeKey)) {
+    record.routeKey = value.routeKey;
+  }
+  if (isNullableNumber(value.routeVersion)) {
+    record.routeVersion = value.routeVersion;
+  }
   if (isString(value.localeNote)) {
     record.localeNote = value.localeNote;
   }
@@ -334,6 +410,12 @@ export function parseActivityWindow(value: unknown): ActivityWindow | null {
   };
   if (isBoolean(value.isTruncated)) {
     out.isTruncated = value.isTruncated;
+  }
+  if (isNullableString(value.nextCursor)) {
+    out.nextCursor = value.nextCursor;
+  }
+  if (isFiniteNumber(value.totalCount)) {
+    out.totalCount = value.totalCount;
   }
   return out;
 }
@@ -457,7 +539,7 @@ function parseTraceEventAttempt(value: unknown): TraceEventAttempt | null {
   ) {
     return null;
   }
-  return {
+  const outAtt: TraceEventAttempt = {
     attemptId: value.attemptId,
     ordinal: Math.round(value.ordinal),
     provider: value.provider,
@@ -470,6 +552,13 @@ function parseTraceEventAttempt(value: unknown): TraceEventAttempt | null {
     isFallback: value.isFallback,
     synthetic: value.synthetic,
   };
+  if (
+    isString(value.attemptKind) &&
+    ATTEMPT_KINDS.has(value.attemptKind as AttemptKind)
+  ) {
+    outAtt.attemptKind = value.attemptKind as AttemptKind;
+  }
+  return outAtt;
 }
 
 export function parseTraceEventV2(value: unknown): TraceEventV2 | null {
@@ -560,8 +649,50 @@ export function parseTraceEventV2(value: unknown): TraceEventV2 | null {
   if (isString(value.costStatus) && COST_STATUSES.has(value.costStatus as CostStatus)) {
     outEvent.costStatus = value.costStatus as CostStatus;
   }
+  if (isNullableString(value.routeKey)) {
+    outEvent.routeKey = value.routeKey;
+  }
+  if (isNullableNumber(value.routeVersion)) {
+    outEvent.routeVersion = value.routeVersion;
+  }
   if (isNullableString(value.limitResetAtIso)) {
     outEvent.limitResetAtIso = value.limitResetAtIso;
+  }
+  if (
+    isString(value.policyDecision) &&
+    POLICY_DECISIONS.has(value.policyDecision as PolicyDecision)
+  ) {
+    outEvent.policyDecision = value.policyDecision as PolicyDecision;
+  }
+  if (isNullableString(value.policyCode)) {
+    outEvent.policyCode = value.policyCode;
+  }
+  if (
+    isString(value.schemaValidationStatus) &&
+    SCHEMA_VALIDATION_STATUSES.has(
+      value.schemaValidationStatus as SchemaValidationStatus,
+    )
+  ) {
+    outEvent.schemaValidationStatus =
+      value.schemaValidationStatus as SchemaValidationStatus;
+  }
+  if (isBoolean(value.repairAttempted)) {
+    outEvent.repairAttempted = value.repairAttempted;
+  }
+  if (isNullableNumber(value.repairCostMicroInr)) {
+    outEvent.repairCostMicroInr = value.repairCostMicroInr;
+  }
+  if (isNullableNumber(value.repairDurationMs)) {
+    outEvent.repairDurationMs = value.repairDurationMs;
+  }
+  if (
+    isString(value.finalValidationStatus) &&
+    FINAL_VALIDATION_STATUSES.has(
+      value.finalValidationStatus as FinalValidationStatus,
+    )
+  ) {
+    outEvent.finalValidationStatus =
+      value.finalValidationStatus as FinalValidationStatus;
   }
   return outEvent;
 }

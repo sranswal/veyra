@@ -1,8 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 import { loadRootEnv } from "./env.js";
+import { loadMigrationFiles, runMigrations } from "./migrationRunner.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const migrationsDir = resolve(here, "../migrations");
@@ -14,18 +14,16 @@ async function main() {
     throw new Error("DATABASE_URL is required to run migrations.");
   }
 
-  const files = readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort((a, b) => a.localeCompare(b));
-
+  const migrations = loadMigrationFiles(migrationsDir);
   const pool = new Pool({ connectionString: databaseUrl });
+  const client = await pool.connect();
   try {
-    for (const file of files) {
-      const sql = readFileSync(resolve(migrationsDir, file), "utf8");
-      await pool.query(sql);
-      console.log(`Applied migration ${file} successfully.`);
-    }
+    const result = await runMigrations(client, migrations);
+    console.log(
+      `Migrations complete: applied=[${result.applied.join(",")}] baselined=[${result.baselined.join(",")}] skipped=[${result.skipped.join(",")}]`,
+    );
   } finally {
+    client.release();
     await pool.end();
   }
 }

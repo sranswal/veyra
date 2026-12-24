@@ -84,8 +84,16 @@ describe("control-plane tenant isolation and dev auth", () => {
       headers: { "x-team-id": "team_a" },
       remoteAddress: "127.0.0.1",
     });
-    expect(activityRes.statusCode).toBe(200);
-    const body = activityRes.json<{ teamLabel: string; requests: unknown[] }>();
+    expect(activityRes.statusCode).toBe(403);
+
+    const ownActivityRes = await app.inject({
+      method: "GET",
+      url: "/api/activity",
+      headers: { "x-team-id": "team_a" },
+      remoteAddress: "127.0.0.1",
+    });
+    expect(ownActivityRes.statusCode).toBe(200);
+    const body = ownActivityRes.json<{ teamLabel: string; requests: unknown[] }>();
     expect(body.teamLabel).toBe("Payments");
     expect(body.requests).toHaveLength(0);
 

@@ -12,13 +12,17 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import type {
+  AttemptKind,
   CacheDecision,
   CostStatus,
+  FinalValidationStatus,
   GatewayStatus,
+  PolicyDecision,
   ProviderAttempt,
   ProviderId,
   RedactionCategory,
   RoutingPolicyId,
+  SchemaValidationStatus,
 } from "@veyra/contracts";
 
 export const teams = pgTable(
@@ -31,10 +35,15 @@ export const teams = pgTable(
     rpmLimit: integer("rpm_limit"),
     tokenBudget: integer("token_budget"),
     budgetMicroInr: bigint("budget_micro_inr", { mode: "number" }),
+    ceilingTokenBudget: integer("ceiling_token_budget"),
+    ceilingMicroInr: bigint("ceiling_micro_inr", { mode: "number" }),
+    ownerUserId: text("owner_user_id"),
+    version: integer("version").notNull().default(1),
     blockedTopics: jsonb("blocked_topics")
       .$type<string[]>()
       .notNull()
       .default([]),
+    blockedTopicsVersion: integer("blocked_topics_version").notNull().default(1),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     isEvalTeam: boolean("is_eval_team").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -54,6 +63,7 @@ export const apiKeys = pgTable(
     keyPrefix: text("key_prefix").notNull(),
     keyDigest: text("key_digest").notNull(),
     label: text("label").notNull(),
+    rpmLimit: integer("rpm_limit"),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -86,6 +96,10 @@ export const routeSnapshots = pgTable(
     allowedModels: jsonb("allowed_models")
       .$type<AllowedModelEntry[]>()
       .notNull(),
+    publishedByUserId: text("published_by_user_id"),
+    publishedByLogin: text("published_by_login"),
+    rolledBackFromVersion: integer("rolled_back_from_version"),
+    changeSummary: text("change_summary"),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -110,6 +124,8 @@ export const traceRequests = pgTable(
     requestId: text("request_id").notNull(),
     eventId: text("event_id").notNull(),
     route: text("route").notNull(),
+    routeKey: text("route_key"),
+    routeVersion: integer("route_version"),
     environment: text("environment").notNull(),
     requestedModel: text("requested_model").notNull(),
     routingPolicy: text("routing_policy").notNull(),
@@ -138,6 +154,17 @@ export const traceRequests = pgTable(
       .notNull()
       .default("pending"),
     limitResetAt: timestamp("limit_reset_at", { withTimezone: true }),
+    policyDecision: text("policy_decision").$type<PolicyDecision>(),
+    policyCode: text("policy_code"),
+    schemaValidationStatus: text(
+      "schema_validation_status",
+    ).$type<SchemaValidationStatus>(),
+    repairAttempted: boolean("repair_attempted").notNull().default(false),
+    repairCostMicroInr: integer("repair_cost_micro_inr"),
+    repairDurationMs: integer("repair_duration_ms"),
+    finalValidationStatus: text(
+      "final_validation_status",
+    ).$type<FinalValidationStatus>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -167,6 +194,7 @@ export const traceAttempts = pgTable(
     timeToFirstTokenMs: integer("time_to_first_token_ms"),
     isFallback: boolean("is_fallback").notNull().default(false),
     synthetic: boolean("synthetic").notNull().default(false),
+    attemptKind: text("attempt_kind").$type<AttemptKind>(),
     outcome: text("outcome").$type<ProviderAttempt["outcome"]>().notNull(),
     errorCode: text("error_code"),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -249,6 +277,16 @@ export const budgetReservations = pgTable(
     id: text("id").primaryKey(),
     teamId: text("team_id").notNull(),
     requestId: text("request_id").notNull(),
+    attemptId: text("attempt_id"),
+    attemptKind: text("attempt_kind")
+      .$type<AttemptKind>()
+      .notNull()
+      .default("primary"),
+    priceRevisionId: text("price_revision_id").references(
+      () => priceRevisions.id,
+      { onDelete: "restrict" },
+    ),
+    fxRevision: text("fx_revision"),
     periodKey: text("period_key").notNull(),
     reservedTokens: bigint("reserved_tokens", { mode: "number" }).notNull(),
     reservedMicroInr: bigint("reserved_micro_inr", {
@@ -271,10 +309,11 @@ export const budgetReservations = pgTable(
       .defaultNow(),
   },
   (table) => [
-    uniqueIndex("budget_reservations_request_idx").on(
+    index("budget_reservations_request_lookup_idx").on(
       table.teamId,
       table.requestId,
     ),
+    uniqueIndex("budget_reservations_attempt_idx").on(table.attemptId),
   ],
 );
 
@@ -282,6 +321,10 @@ export const usageAttempts = pgTable(
   "usage_attempts",
   {
     attemptId: text("attempt_id").primaryKey(),
+    attemptKind: text("attempt_kind")
+      .$type<AttemptKind>()
+      .notNull()
+      .default("primary"),
     reservationId: text("reservation_id").references(
       () => budgetReservations.id,
       { onDelete: "restrict" },
@@ -306,6 +349,8 @@ export const usageAttempts = pgTable(
       .$type<"settled" | "pending" | "unpriced" | "not_billable">()
       .notNull(),
     overageFlagged: boolean("overage_flagged").notNull().default(false),
+    reconciledAt: timestamp("reconciled_at", { withTimezone: true }),
+    reconciliationNote: text("reconciliation_note"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

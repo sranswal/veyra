@@ -8,6 +8,7 @@ export default tseslint.config(
     ignores: [
       "**/dist/**",
       "**/dist-demo/**",
+      "**/dist-live/**",
       "**/node_modules/**",
       ".agents/**",
       "docs/**",

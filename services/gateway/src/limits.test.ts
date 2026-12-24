@@ -895,6 +895,8 @@ describe("03B gateway eval hook, RPM, budgets, per-team policies, and split dead
         reserve: () => Promise.reject(new Error("postgres_down")),
         settleAttempt: () => Promise.reject(new Error("postgres_down")),
         finalizeReservation: () => Promise.resolve(),
+        reconcilePendingAttempt: () => Promise.reject(new Error("postgres_down")),
+        listPendingHolds: () => Promise.reject(new Error("postgres_down")),
         getSummary: () => Promise.reject(new Error("postgres_down")),
       },
     });

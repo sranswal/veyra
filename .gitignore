@@ -9,6 +9,7 @@ node_modules/
 __pycache__/
 dist/
 dist-demo/
+dist-live/
 test-results/
 playwright-report/
 coverage/

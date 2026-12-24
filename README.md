@@ -6,12 +6,23 @@ Product engineers should be able to trace a failed refund, replay it safely,
 compare a fix across models and promote a prompt without redeploying their app.
 Platform administrators manage keys, routing, privacy and spend across teams.
 
-**Status** · Milestone 01 complete (console foundation). **Milestone 02 code
-implemented** (infra Compose, Drizzle migrations, provisioning CLI, OpenAI/Groq
-adapters, gateway, async Redis Streams trace worker, control-plane read API, and
-live console integration). Live verification against Docker PostgreSQL/Redis and
-real OpenAI/Groq API credentials remains **blocked / unverified** on this machine
-because Docker, PostgreSQL, Redis, and provider keys are not yet configured.
+**Status** · Milestone 01 complete (console foundation). **Milestone 02, 03A,
+03B, 03C, 04A, 04B, and 04C code implemented** (infra Compose, Drizzle migrations
+`0001`–`0007` with checksum-verified transactional runner, provisioning CLI,
+OpenAI/Groq adapters, gateway routing/resilience/chaos, dynamic per-key RPM
+limits, per-attempt budget reservations & open-hold recovery, literal
+Unicode/Hindi blocked-topic enforcement, hardened PII redaction, bounded Ajv
+JSON schema validation with single automatic repair, workspace RBAC/sessions &
+GitHub OAuth behind config, cross-team `GET /api/activity?team=all`,
+ledger-backed `GET /api/overview`, team administration `/teams` &
+`/teams/:slug`, **Routing Studio (`/routes` & `/routes/:team/:route`) with
+single shared planner & immutable versioned revisions, team-scoped
+`X-Tomato-Route` pinning, isolated loopback Chaos Playground (5 scenarios),
+and route-scoped Privacy Lens with real synthetic `redactPayload()` demo**, and
+multi-team/40-team local simulations). Live verification against Docker
+PostgreSQL/Redis, real GitHub OAuth, and real OpenAI/Groq credentials remains
+**blocked / unverified** on this machine because Docker, PostgreSQL, Redis,
+OAuth app credentials, and provider keys are not yet configured.
 
 ## Design handoff
 
@@ -47,12 +58,31 @@ attempts through `/api/requests/:id`.
 npx.cmd pnpm@10.12.1 build
 npx.cmd pnpm@10.12.1 sim:local
 npx.cmd pnpm@10.12.1 sim:03b
+npx.cmd pnpm@10.12.1 sim:03c
+npx.cmd pnpm@10.12.1 sim:04a
+node scripts/sim-04a.mjs --teams=40
+npx.cmd pnpm@10.12.1 sim:04b
+npx.cmd pnpm@10.12.1 sim:04c
+
+# One-command 04C end-to-end simulation (gateway :3001 + control-plane :3002, SIMULATION ONLY):
+node scripts/sim-04c.mjs --serve
+# In a second terminal:
+npx.cmd pnpm@10.12.1 dev:live
+# Open http://127.0.0.1:5173/routes, /routes/support/default, Test failure, or Privacy.
 
 # Optional: keep simulated gateway (:3001) + control-plane (:3002) running for live UI inspection
 node scripts/sim-local.mjs --serve
 # In a second terminal:
 npx.cmd pnpm@10.12.1 dev:live
 ```
+
+### Guardrails, policy semantics, and status codes (Milestone 03C)
+
+- **Per-attempt accounting (`0004_guardrails_and_accounting.sql`)**: Every real provider dispatch (`primary`, `retry`, `fallback`, `repair`) reserves capacity independently against that candidate's pinned price revision. Timeouts, network failures, unreadable 2xx bodies, truncated streams, and post-dispatch cancellation retain durable `pending_hold` reservations until reconciled idempotently via `reconcilePendingAttempt` (`late_usage` or `confirmed_zero`) against the original period and pinned price.
+- **Blocked topics (`403 blocked_topic_policy`)**: Enforced before cache lookup, routing, or paid reservations using Unicode NFKC normalization, lowercasing, punctuation/whitespace collapsing, and literal word/phrase boundaries across ASCII and Devanagari/Hindi. Tenant topic strings are treated strictly as literal data (never RegExp). Limitation: literal matching does not detect paraphrases, transliteration, or non-NFKC homoglyphs.
+- **JSON Schema validation (`response_format.type=json_schema`)**: Strictly validated locally with bounded Ajv 8 (max 16 KB schema, depth 10, 250 nodes, 64 cached validators; no `$ref`, external loading, coercion, defaults, or unsafe regexes). Combining `tools` with `json_schema` returns `400 incompatible_response_format_with_tools`.
+- **Single automatic repair**: One non-tool semantic repair runs per external request on completed invalid JSON/schema output using the same approved model, original deadline, fresh privacy/topic checks, fresh budget reservation, and **one** external RPM charge. Refusals, interrupted responses, and provider errors do not trigger repair. Twice-invalid output returns sanitized `502 schema_validation_failed` without exposing raw model text. Schema-constrained SSE streams buffer privately until validated before emitting HTTP 200; ordinary streaming stays incremental.
+- **Deferred real-infrastructure checklist**: Live Docker Compose (`pgvector/pgvector:pg16`, `redis:7.4-alpine`), migrations `0001`–`0004` idempotency, isolated `test:infra`, concurrent Postgres per-attempt reservations & reconciliation, Redis Lua RPM/breaker races, stopped-worker `XAUTOCLAIM` recovery, cross-team Postgres 404 isolation, and `tests/smoke/real-providers.mjs --required` with real OpenAI/Groq credentials.
 
 These upstreams are explicitly labeled **synthetic** and do **not** count as
 real-provider inference or live Redis/PostgreSQL verification.

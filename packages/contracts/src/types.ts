@@ -2,6 +2,27 @@ export type GatewayStatus = "delivered" | "error" | "interrupted";
 
 export type CostStatus = "settled" | "pending" | "unpriced" | "confirmed_zero";
 
+export type AttemptKind = "primary" | "retry" | "fallback" | "repair";
+
+export type PolicyDecision = "allowed" | "blocked_topic";
+
+export type SchemaValidationStatus =
+  | "not_requested"
+  | "valid"
+  | "invalid_repaired"
+  | "invalid_failed"
+  | "refused"
+  | "interrupted"
+  | "skipped_error";
+
+export type FinalValidationStatus =
+  | "not_requested"
+  | "valid"
+  | "invalid"
+  | "refused"
+  | "interrupted"
+  | "skipped";
+
 export type RoutingPolicyId =
   | "default"
   | "cheapest"
@@ -38,6 +59,8 @@ export interface ProviderAttempt {
   id: string;
   /** 1-based execution ordinal (optional for legacy v1 records). */
   ordinal?: number;
+  /** Semantic execution role distinguishing primary, transport retry, fallback, and schema repair. */
+  attemptKind?: AttemptKind;
   provider: ProviderId;
   model: string;
   statusCode: number;
@@ -62,9 +85,14 @@ export interface ToolEvidence {
 export interface TraceRecord {
   id: string;
   sessionId: string;
+  teamId?: string;
   team: string;
   environment: "Local" | "Sandbox" | "Staging" | "Production";
   route: string;
+  /** Optional named route key pinned on this request (null for legacy traces). */
+  routeKey?: string | null;
+  /** Optional immutable route snapshot version pinned for this request (including retries/repair). */
+  routeVersion?: number | null;
   title: string;
   shortLabel: string;
   /** Null when prompt versioning metadata is unavailable (never default to a fake version). */
@@ -96,6 +124,13 @@ export interface TraceRecord {
   usagePending: boolean;
   costStatus?: CostStatus;
   limitResetAtIso?: string | null;
+  policyDecision?: PolicyDecision;
+  policyCode?: string | null;
+  schemaValidationStatus?: SchemaValidationStatus;
+  repairAttempted?: boolean;
+  repairCostMicroInr?: number | null;
+  repairDurationMs?: number | null;
+  finalValidationStatus?: FinalValidationStatus;
   redactedCategories: readonly RedactionSummaryItem[];
   cacheDecision: CacheDecision;
   cacheEligible: boolean;
@@ -134,6 +169,10 @@ export interface ActivityWindow {
   availableProviders: readonly ProviderId[];
   coverageLabel: string | null;
   isTruncated?: boolean;
+  /** Opaque next-page cursor for cross-team or paginated activity reads. */
+  nextCursor?: string | null;
+  /** Total matching requests before pagination (when provided by server). */
+  totalCount?: number;
   isSampleData: boolean;
   requests: readonly TraceRecord[];
   lastUpdatedIso: string;
@@ -188,6 +227,7 @@ export interface TraceEventAttempt {
   errorCode: string | null;
   isFallback: boolean;
   synthetic: boolean;
+  attemptKind?: AttemptKind;
 }
 
 /**
@@ -241,6 +281,8 @@ export interface TraceEventV2 {
   teamId: string;
   teamSlug: string;
   route: string;
+  routeKey?: string | null;
+  routeVersion?: number | null;
   environment: "local" | "sandbox" | "staging" | "production";
   requestedModel: string;
   routingPolicy: string;
@@ -264,6 +306,13 @@ export interface TraceEventV2 {
   usagePending: boolean;
   costStatus?: CostStatus;
   limitResetAtIso?: string | null;
+  policyDecision?: PolicyDecision;
+  policyCode?: string | null;
+  schemaValidationStatus?: SchemaValidationStatus;
+  repairAttempted?: boolean;
+  repairCostMicroInr?: number | null;
+  repairDurationMs?: number | null;
+  finalValidationStatus?: FinalValidationStatus;
   attempts: readonly TraceEventAttempt[];
 }
 

@@ -52,7 +52,7 @@ export function createPostgresKeyAuthenticator(
            t.slug AS team_slug,
            t.name AS team_name,
            t.environment,
-           t.rpm_limit,
+           COALESCE(k.rpm_limit, t.rpm_limit) AS rpm_limit,
            t.token_budget,
            t.budget_micro_inr,
            t.blocked_topics,

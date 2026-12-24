@@ -4,8 +4,13 @@ import { z } from "zod";
 import {
   normalizeProviderId,
   type ApiErrorEnvelope,
+  type AttemptKind,
   type CostStatus,
+  type FinalValidationStatus,
+  type PolicyDecision,
   type ProviderId,
+  type RouteDeploymentConfig,
+  type SchemaValidationStatus,
   type TraceEventAttempt,
   type TraceEventV2,
 } from "@veyra/contracts";
@@ -36,13 +41,25 @@ import {
   type Clock,
 } from "./clock.js";
 import type { EvalTeamProvisioner } from "./evalTeams.js";
+import { checkBlockedTopics } from "./policy.js";
 import { createMemoryRateLimiter, type RateLimiter } from "./rateLimiter.js";
-import { redactPayload, UnsupportedContentError } from "./redact.js";
+import {
+  redactPayload,
+  sanitizeDiagnostic,
+  UnsupportedContentError,
+} from "./redact.js";
 import {
   planRoute,
   type RouteCandidate,
   type RoutingPolicy,
 } from "./routePlanner.js";
+import {
+  BoundedSchemaRegistry,
+  extractChoiceContent,
+  parseResponseFormat,
+  validateJsonOutput,
+  type CompiledSchemaValidator,
+} from "./schemaGuard.js";
 import type { NonBlockingTraceBuffer } from "./traceBuffer.js";
 import { RollingTtftTracker } from "./ttftTracker.js";
 
@@ -58,7 +75,7 @@ export interface GatewayDeps {
   clock?: Clock;
   evalEnabled?: boolean;
   maxBodyBytes?: number;
-  /** Shared absolute request deadline including backoff. Default 30,000 ms. */
+  /** Shared absolute request deadline including backoff and repair. Default 30,000 ms. */
   requestTimeoutMs?: number;
   /** Time allowed per attempt to connect, receive headers, and emit first valid chunk. Heartbeats do not reset it. Default 5,000 ms. */
   firstEventTimeoutMs?: number;
@@ -78,10 +95,27 @@ export interface GatewayDeps {
         | "configuredCostMicroInrPer1k"
         | "recentHealthyTtftMs"
         | "approvedQualityScore"
+        | "qualitySource"
         | "credentialPool"
       >
     >
   >;
+  /**
+   * Optional dynamic route snapshot loader keyed strictly by (authenticated teamId, routeKey).
+   * Enables zero-restart policy publishing and per-request revision pinning across retries/repair.
+   */
+  routeSnapshotProvider?: (
+    teamId: string,
+    routeKey: string,
+  ) => Promise<{
+    routeKey: string;
+    version: number;
+    policy: RoutingPolicy;
+    defaultProvider: ProviderId;
+    defaultModel: string;
+    deployments: readonly RouteDeploymentConfig[];
+    blockedTopics?: readonly string[];
+  } | null>;
 }
 
 const chatRequestSchema = z.looseObject({
@@ -90,6 +124,7 @@ const chatRequestSchema = z.looseObject({
   stream: z.boolean().optional(),
   tools: z.array(z.record(z.string(), z.unknown())).max(64).optional(),
   tool_choice: z.unknown().optional(),
+  response_format: z.unknown().optional(),
   temperature: z.number().min(0).max(2).optional(),
   max_tokens: z.number().int().min(1).max(32768).optional(),
   top_p: z.number().min(0).max(1).optional(),
@@ -125,7 +160,7 @@ function sendError(
   }
   const payload: ApiErrorEnvelope & { reset_at?: string } = {
     error: {
-      message,
+      message: sanitizeDiagnostic(message, 280),
       type,
       code,
       request_id: requestId,
@@ -159,6 +194,104 @@ function isForwardableSseEvent(event: ParsedSseEvent): boolean {
   }
 }
 
+function buildValidatedSsePayload(params: {
+  requestId: string;
+  model: string;
+  content: string;
+  finishReason: string;
+  usage: {
+    promptTokens: number | null;
+    completionTokens: number | null;
+    totalTokens: number | null;
+  };
+}): string {
+  const created = Math.floor(Date.now() / 1000);
+  const chunkId = `chatcmpl_${params.requestId.replace(/^req_/, "")}`;
+  const firstChunk = {
+    id: chunkId,
+    object: "chat.completion.chunk",
+    created,
+    model: params.model,
+    choices: [
+      {
+        index: 0,
+        delta: { role: "assistant", content: params.content },
+        finish_reason: null,
+      },
+    ],
+  };
+  const finalChunk: Record<string, unknown> = {
+    id: chunkId,
+    object: "chat.completion.chunk",
+    created,
+    model: params.model,
+    choices: [
+      {
+        index: 0,
+        delta: {},
+        finish_reason: params.finishReason,
+      },
+    ],
+  };
+  if (params.usage.promptTokens !== null && params.usage.completionTokens !== null) {
+    finalChunk.usage = {
+      prompt_tokens: params.usage.promptTokens,
+      completion_tokens: params.usage.completionTokens,
+      total_tokens:
+        params.usage.totalTokens ??
+        params.usage.promptTokens + params.usage.completionTokens,
+    };
+  }
+  return `data: ${JSON.stringify(firstChunk)}\n\ndata: ${JSON.stringify(finalChunk)}\n\ndata: [DONE]\n\n`;
+}
+
+function extractStreamContentAndRefusal(events: readonly ParsedSseEvent[]): {
+  content: string;
+  refused: boolean;
+} {
+  let content = "";
+  let refused = false;
+  for (const ev of events) {
+    if (ev.isDone) continue;
+    try {
+      const parsed = JSON.parse(ev.data) as Record<string, unknown>;
+      const choices: unknown[] = Array.isArray(parsed.choices) ? parsed.choices : [];
+      const first: unknown = choices[0];
+      if (typeof first !== "object" || first === null || Array.isArray(first)) {
+        continue;
+      }
+      const choice = first as Record<string, unknown>;
+      if (choice.finish_reason === "content_filter") {
+        refused = true;
+      }
+      const delta = choice.delta;
+      if (typeof delta === "object" && delta !== null && !Array.isArray(delta)) {
+        const d = delta as Record<string, unknown>;
+        if (typeof d.content === "string") {
+          content += d.content;
+        }
+        if (typeof d.refusal === "string" && d.refusal.length > 0) {
+          refused = true;
+        }
+      }
+    } catch {
+      // Ignore malformed chunk JSON during content aggregation.
+    }
+  }
+  return { content, refused };
+}
+
+function addRedactionCounts(
+  target: TraceEventV2["redactionCounts"],
+  addition: TraceEventV2["redactionCounts"],
+): void {
+  for (const [k, v] of Object.entries(addition)) {
+    if (typeof v !== "number" || v <= 0) continue;
+    const key = k as keyof TraceEventV2["redactionCounts"];
+    target[key] = (target[key] ?? 0) + v;
+  }
+}
+
 export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
   const maxBodyBytes = deps.maxBodyBytes ?? 262_144;
   const requestTimeoutMs = deps.requestTimeoutMs ?? 30_000;
@@ -171,14 +304,40 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
   const rateLimiter = deps.rateLimiter ?? createMemoryRateLimiter(clock);
   const budgetLedger = deps.budgetLedger ?? createMemoryBudgetLedger(clock, []);
   const ttftTracker = deps.ttftTracker ?? new RollingTtftTracker();
+  const schemaRegistry = new BoundedSchemaRegistry();
   const configuredProviders = new Set<ProviderId>(
     Object.keys(deps.adapters) as ProviderId[],
   );
 
-  // Allowlisted metadata-only logging; never log headers, authorization or bodies.
+  // Allowlisted metadata-only logging; never log headers, authorization, bodies or invalid model output.
   const app = Fastify({
     bodyLimit: maxBodyBytes,
     logger: false,
+  });
+
+  app.setErrorHandler((err, _request, reply) => {
+    const statusCode =
+      typeof (err as { statusCode?: unknown }).statusCode === "number"
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    const safeStatus = statusCode >= 400 && statusCode < 600 ? statusCode : 500;
+    const rawCode =
+      typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : "gateway_error";
+    const safeMessage =
+      safeStatus === 413
+        ? "Request body exceeds allowed size limit."
+        : safeStatus === 400
+          ? "Request body could not be parsed."
+          : "Internal gateway error.";
+    return reply.code(safeStatus).send({
+      error: {
+        message: safeMessage,
+        type: safeStatus >= 500 ? "server_error" : "invalid_request_error",
+        code: sanitizeDiagnostic(rawCode, 64),
+      },
+    });
   });
 
   app.get("/healthz", () => ({
@@ -291,6 +450,50 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         ? identity.environment
         : "local";
 
+    // Optional team-scoped named route selection via X-Tomato-Route header.
+    const rawRouteHeader = request.headers["x-tomato-route"];
+    const routeHeaderStr = Array.isArray(rawRouteHeader)
+      ? rawRouteHeader[0]
+      : rawRouteHeader;
+    const explicitRouteRequested = Boolean(routeHeaderStr && routeHeaderStr.trim().length > 0);
+    const requestedRouteKey = explicitRouteRequested
+      ? routeHeaderStr!.trim().toLowerCase()
+      : "default";
+    if (explicitRouteRequested && !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(requestedRouteKey)) {
+      return sendError(
+        reply,
+        400,
+        requestId,
+        "invalid_route_key",
+        "invalid_request_error",
+        "X-Tomato-Route header must contain 1–48 lowercase letters, digits, hyphens, or underscores.",
+      );
+    }
+
+    // Fetch and PIN one immutable route snapshot for this entire request (including retries/repair).
+    const pinnedSnapshot = deps.routeSnapshotProvider
+      ? await deps.routeSnapshotProvider(identity.teamId, requestedRouteKey)
+      : null;
+    if (explicitRouteRequested && deps.routeSnapshotProvider && !pinnedSnapshot) {
+      // Return 404 without disclosing whether the route exists on any other team.
+      return sendError(
+        reply,
+        404,
+        requestId,
+        "route_not_found",
+        "not_found_error",
+        "Requested route was not found for this team.",
+      );
+    }
+    const pinnedRouteKey = pinnedSnapshot?.routeKey ?? requestedRouteKey;
+    const pinnedRouteVersion = pinnedSnapshot?.version ?? null;
+    const effectiveBlockedTopics =
+      pinnedSnapshot?.blockedTopics ?? identity.blockedTopics;
+    if (pinnedRouteVersion !== null) {
+      reply.header("x-veyra-route-key", pinnedRouteKey);
+      reply.header("x-veyra-route-version", String(pinnedRouteVersion));
+    }
+
     const parsedBody = chatRequestSchema.safeParse(request.body);
     if (!parsedBody.success) {
       deps.traceBuffer.tryOffer({
@@ -323,6 +526,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         usagePending: false,
         costStatus: "confirmed_zero",
         limitResetAtIso: null,
+        policyDecision: "allowed",
+        policyCode: "allowed",
+        schemaValidationStatus: "not_requested",
+        repairAttempted: false,
+        repairCostMicroInr: null,
+        repairDurationMs: null,
+        finalValidationStatus: "not_requested",
         attempts: [],
       });
       return sendError(
@@ -377,6 +587,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
           usagePending: false,
           costStatus: "confirmed_zero",
           limitResetAtIso: null,
+          policyDecision: "allowed",
+          policyCode: "allowed",
+          schemaValidationStatus: "not_requested",
+          repairAttempted: false,
+          repairCostMicroInr: null,
+          repairDurationMs: null,
+          finalValidationStatus: "not_requested",
           attempts: [],
         });
         return sendError(
@@ -420,6 +637,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
           usagePending: false,
           costStatus: "confirmed_zero",
           limitResetAtIso: rpmResult.resetAtIso,
+          policyDecision: "allowed",
+          policyCode: "allowed",
+          schemaValidationStatus: "not_requested",
+          repairAttempted: false,
+          repairCostMicroInr: null,
+          repairDurationMs: null,
+          finalValidationStatus: "not_requested",
           attempts: [],
         });
         return sendError(
@@ -437,15 +661,15 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       }
     }
 
-    // 2. Redact nested PII before any external call.
+    // 2. Redact nested PII (messages, tool arguments, tool results, schema annotations) before any policy/provider step.
     let redactedRequest: ChatCompletionRequest;
-    let redactionCounts: TraceEventV2["redactionCounts"] = {};
+    const redactionCounts: TraceEventV2["redactionCounts"] = {};
     let totalRedacted = 0;
 
     try {
       const redaction = redactPayload(bodyData);
       redactedRequest = redaction.redacted as ChatCompletionRequest;
-      redactionCounts = redaction.counts;
+      addRedactionCounts(redactionCounts, redaction.counts);
       totalRedacted = redaction.totalRedacted;
     } catch (err) {
       const isUnsupported = err instanceof UnsupportedContentError;
@@ -486,6 +710,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         usagePending: false,
         costStatus: "confirmed_zero",
         limitResetAtIso: null,
+        policyDecision: "allowed",
+        policyCode: "allowed",
+        schemaValidationStatus: "not_requested",
+        repairAttempted: false,
+        repairCostMicroInr: null,
+        repairDurationMs: null,
+        finalValidationStatus: "not_requested",
         attempts: [],
       });
 
@@ -499,18 +730,190 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       );
     }
 
+    // 3. Enforce authenticated team's literal blocked_topics BEFORE cache lookup, routing, or paid reservations.
+    // Check raw payload (so PII placeholders do not obscure a phrase) AND redacted payload; never echo matched text.
+    const topicCheckRaw = checkBlockedTopics(bodyData, effectiveBlockedTopics);
+    const topicCheckRedacted = topicCheckRaw.allowed
+      ? checkBlockedTopics(redactedRequest, effectiveBlockedTopics)
+      : topicCheckRaw;
+    if (!topicCheckRedacted.allowed) {
+      deps.traceBuffer.tryOffer({
+        schemaVersion: 2,
+        eventId: `evt_${randomUUID()}`,
+        requestId,
+        teamId: identity.teamId,
+        teamSlug: identity.teamSlug,
+        route: "/v1/chat/completions",
+        routeKey: pinnedRouteKey,
+        routeVersion: pinnedRouteVersion,
+        environment: envName,
+        requestedModel,
+        routingPolicy: "policy_blocked",
+        routingReason: "Request denied by team blocked-topic policy before dispatch.",
+        startedAtIso,
+        finishedAtIso: new Date(clock.now()).toISOString(),
+        totalDurationMs: Math.max(0, clock.now() - startClockMs),
+        gatewayStatus: "error",
+        finishReason: null,
+        errorCode: "blocked_topic_policy",
+        streamed: wantsStream,
+        usedFallback: false,
+        finalProvider: null,
+        cacheDecision: "bypassed_disabled",
+        cacheEligible: false,
+        redactionCounts,
+        promptTokens: null,
+        completionTokens: null,
+        totalTokens: null,
+        costMicroInr: 0,
+        usagePending: false,
+        costStatus: "confirmed_zero",
+        limitResetAtIso: null,
+        policyDecision: "blocked_topic",
+        policyCode: "blocked_topic_policy",
+        schemaValidationStatus: "not_requested",
+        repairAttempted: false,
+        repairCostMicroInr: null,
+        repairDurationMs: null,
+        finalValidationStatus: "not_requested",
+        attempts: [],
+      });
+      return sendError(
+        reply,
+        403,
+        requestId,
+        "blocked_topic_policy",
+        "policy_error",
+        "Request was rejected by the team's blocked-topic policy.",
+      );
+    }
+
+    // 4. Parse and compile response_format (json_schema validated strictly via bounded Ajv).
+    const parsedFormat = parseResponseFormat(redactedRequest.response_format, hasTools);
+    if (parsedFormat.kind === "invalid") {
+      deps.traceBuffer.tryOffer({
+        schemaVersion: 2,
+        eventId: `evt_${randomUUID()}`,
+        requestId,
+        teamId: identity.teamId,
+        teamSlug: identity.teamSlug,
+        route: "/v1/chat/completions",
+        environment: envName,
+        requestedModel,
+        routingPolicy: "schema_rejected",
+        routingReason: "Rejected invalid or unsafe JSON schema before dispatch.",
+        startedAtIso,
+        finishedAtIso: new Date(clock.now()).toISOString(),
+        totalDurationMs: Math.max(0, clock.now() - startClockMs),
+        gatewayStatus: "error",
+        finishReason: null,
+        errorCode: parsedFormat.code,
+        streamed: wantsStream,
+        usedFallback: false,
+        finalProvider: null,
+        cacheDecision: "bypassed_disabled",
+        cacheEligible: false,
+        redactionCounts,
+        promptTokens: null,
+        completionTokens: null,
+        totalTokens: null,
+        costMicroInr: 0,
+        usagePending: false,
+        costStatus: "confirmed_zero",
+        limitResetAtIso: null,
+        policyDecision: "allowed",
+        policyCode: "allowed",
+        schemaValidationStatus: "skipped_error",
+        repairAttempted: false,
+        repairCostMicroInr: null,
+        repairDurationMs: null,
+        finalValidationStatus: "skipped",
+        attempts: [],
+      });
+      return sendError(
+        reply,
+        400,
+        requestId,
+        parsedFormat.code,
+        "invalid_request_error",
+        parsedFormat.message,
+      );
+    }
+
+    let compiledValidator: CompiledSchemaValidator | null = null;
+    if (parsedFormat.kind === "json_schema") {
+      const compiled = schemaRegistry.compile(
+        parsedFormat.spec,
+        parsedFormat.cacheKey,
+      );
+      if (!compiled.ok) {
+        deps.traceBuffer.tryOffer({
+          schemaVersion: 2,
+          eventId: `evt_${randomUUID()}`,
+          requestId,
+          teamId: identity.teamId,
+          teamSlug: identity.teamSlug,
+          route: "/v1/chat/completions",
+          environment: envName,
+          requestedModel,
+          routingPolicy: "schema_rejected",
+          routingReason: "JSON schema failed strict Ajv compilation.",
+          startedAtIso,
+          finishedAtIso: new Date(clock.now()).toISOString(),
+          totalDurationMs: Math.max(0, clock.now() - startClockMs),
+          gatewayStatus: "error",
+          finishReason: null,
+          errorCode: compiled.code,
+          streamed: wantsStream,
+          usedFallback: false,
+          finalProvider: null,
+          cacheDecision: "bypassed_disabled",
+          cacheEligible: false,
+          redactionCounts,
+          promptTokens: null,
+          completionTokens: null,
+          totalTokens: null,
+          costMicroInr: 0,
+          usagePending: false,
+          costStatus: "confirmed_zero",
+          limitResetAtIso: null,
+          policyDecision: "allowed",
+          policyCode: "allowed",
+          schemaValidationStatus: "skipped_error",
+          repairAttempted: false,
+          repairCostMicroInr: null,
+          repairDurationMs: null,
+          finalValidationStatus: "skipped",
+          attempts: [],
+        });
+        return sendError(
+          reply,
+          400,
+          requestId,
+          compiled.code,
+          "invalid_request_error",
+          compiled.message,
+        );
+      }
+      compiledValidator = compiled.validator;
+    }
+
     const cacheDecision: TraceEventV2["cacheDecision"] = hasTools
       ? "bypassed_tool_call"
       : totalRedacted > 0
         ? "bypassed_pii"
         : "bypassed_disabled";
 
-    // 3. Build candidate list from authenticated team's route snapshot + prices + measured TTFT.
+    // 5. Build candidate list from authenticated team's route snapshot + prices + measured TTFT.
     const rawCandidates: RouteCandidate[] = [];
     const pricesByCandidate = new Map<string, PriceRevision | null>();
     const seen = new Set<string>();
 
-    const pushCandidate = async (provider: ProviderId, model: string) => {
+    const pushCandidate = async (
+      provider: ProviderId,
+      model: string,
+      opts?: { enabled?: boolean; capabilities?: RouteDeploymentConfig["capabilities"] },
+    ) => {
       const id = `${provider}:${model}`;
       if (seen.has(id)) return;
       seen.add(id);
@@ -523,39 +926,72 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       }
       pricesByCandidate.set(id, price);
 
-      const measuredTtft = ttftTracker.getMedianMs(provider, model);
-      const ttftForRanking = measuredTtft ?? meta?.recentHealthyTtftMs;
+      const ttftStats = ttftTracker.getStats(provider, model);
+      const ttftForRanking = ttftStats?.medianMs ?? meta?.recentHealthyTtftMs;
       const costForRanking =
         price !== null
           ? price.promptMicroInrPer1k + price.completionMicroInrPer1k
           : meta?.configuredCostMicroInrPer1k;
 
+      const mergedCaps = opts?.capabilities ?? meta?.capabilities;
       const candidate: RouteCandidate = {
         provider,
         model,
         priority: rawCandidates.length,
-        ...(meta?.capabilities ? { capabilities: meta.capabilities } : {}),
+        ...(opts?.enabled !== undefined ? { enabled: opts.enabled } : {}),
+        ...(mergedCaps ? { capabilities: mergedCaps } : {}),
         ...(meta?.credentialPool ? { credentialPool: meta.credentialPool } : {}),
+        ...(price !== null
+          ? {
+              promptMicroInrPer1k: price.promptMicroInrPer1k,
+              completionMicroInrPer1k: price.completionMicroInrPer1k,
+              priceRevisionId: price.id,
+              fxRevision: price.fxRevision,
+            }
+          : {}),
         ...(typeof costForRanking === "number"
           ? { configuredCostMicroInrPer1k: costForRanking }
           : {}),
         ...(typeof ttftForRanking === "number"
-          ? { recentHealthyTtftMs: ttftForRanking }
+          ? {
+              recentHealthyTtftMs: ttftForRanking,
+              ...(ttftStats
+                ? {
+                    ttftSampleSize: ttftStats.sampleSize,
+                    ttftLastUpdatedMs: ttftStats.lastUpdatedMs,
+                  }
+                : {}),
+            }
           : {}),
         ...(typeof meta?.approvedQualityScore === "number"
-          ? { approvedQualityScore: meta.approvedQualityScore }
+          ? {
+              approvedQualityScore: meta.approvedQualityScore,
+              ...(meta.qualitySource ? { qualitySource: meta.qualitySource } : {}),
+            }
           : {}),
       };
       rawCandidates.push(candidate);
     };
 
-    await pushCandidate(identity.defaultProvider, identity.defaultModel);
-    for (const entry of identity.allowedModels) {
-      await pushCandidate(entry.provider, entry.model);
+    if (pinnedSnapshot && pinnedSnapshot.deployments.length > 0) {
+      const sorted = [...pinnedSnapshot.deployments].sort(
+        (a, b) => a.priority - b.priority,
+      );
+      for (const d of sorted) {
+        await pushCandidate(d.provider, d.model, {
+          ...(d.enabled !== undefined ? { enabled: d.enabled } : {}),
+          ...(d.capabilities ? { capabilities: d.capabilities } : {}),
+        });
+      }
+    } else {
+      await pushCandidate(identity.defaultProvider, identity.defaultModel);
+      for (const entry of identity.allowedModels) {
+        await pushCandidate(entry.provider, entry.model);
+      }
     }
 
     const effectivePolicy: RoutingPolicy =
-      identity.policy ?? deps.defaultPolicy ?? "default";
+      pinnedSnapshot?.policy ?? identity.policy ?? deps.defaultPolicy ?? "default";
 
     const plan = planRoute({
       requestedModel,
@@ -564,6 +1000,7 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       configuredProviders,
       requiresTools: hasTools,
       requiresStream: wantsStream,
+      nowMs: clock.now(),
     });
 
     if (plan.selected.length === 0) {
@@ -597,6 +1034,15 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         usagePending: false,
         costStatus: "confirmed_zero",
         limitResetAtIso: null,
+        policyDecision: "allowed",
+        policyCode: "allowed",
+        schemaValidationStatus:
+          compiledValidator !== null ? "skipped_error" : "not_requested",
+        repairAttempted: false,
+        repairCostMicroInr: null,
+        repairDurationMs: null,
+        finalValidationStatus:
+          compiledValidator !== null ? "skipped" : "not_requested",
         attempts: [],
       });
 
@@ -610,7 +1056,6 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       );
     }
 
-    // 4. Atomic team budget reservation (short transaction, never spans network I/O).
     const tokenLimit = identity.tokenBudget ?? null;
     const microInrLimit = identity.budgetMicroInr ?? null;
     const hasBudgetCap = tokenLimit !== null || microInrLimit !== null;
@@ -623,138 +1068,6 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     };
 
     const primaryCandidate = plan.selected[0];
-    const primaryPrice = primaryCandidate
-      ? pricesByCandidate.get(
-          `${primaryCandidate.provider}:${primaryCandidate.model}`,
-        ) ?? null
-      : null;
-
-    // Missing pricing on an INR-capped route must FAIL CLOSED (never grant free traffic).
-    if (microInrLimit !== null && microInrLimit > 0 && !primaryPrice) {
-      deps.traceBuffer.tryOffer({
-        schemaVersion: 2,
-        eventId: `evt_${randomUUID()}`,
-        requestId,
-        teamId: identity.teamId,
-        teamSlug: identity.teamSlug,
-        route: "/v1/chat/completions",
-        environment: envName,
-        requestedModel,
-        routingPolicy: plan.policy,
-        routingReason: "Missing authoritative price revision for INR-capped route.",
-        startedAtIso,
-        finishedAtIso: new Date(clock.now()).toISOString(),
-        totalDurationMs: Math.max(0, clock.now() - startClockMs),
-        gatewayStatus: "error",
-        finishReason: null,
-        errorCode: "pricing_unavailable",
-        streamed: wantsStream,
-        usedFallback: false,
-        finalProvider: null,
-        cacheDecision,
-        cacheEligible: false,
-        redactionCounts,
-        promptTokens: null,
-        completionTokens: null,
-        totalTokens: null,
-        costMicroInr: null,
-        usagePending: true,
-        costStatus: "unpriced",
-        limitResetAtIso: null,
-        attempts: [],
-      });
-      return sendError(
-        reply,
-        503,
-        requestId,
-        "pricing_unavailable",
-        "server_error",
-        "Pricing revision is missing for this INR-capped route; request rejected safely.",
-      );
-    }
-
-    const estimate = estimateConservativeTokens({
-      messages: outboundBase.messages,
-      tools: outboundBase.tools,
-      maxCompletionTokens,
-    });
-    const estimatedMicroInr = primaryPrice
-      ? computeCostMicroInr({
-          promptTokens: estimate.estimatedPromptTokens,
-          completionTokens: estimate.maxCompletionTokens,
-          price: primaryPrice,
-        })
-      : 0;
-
-    let reservation: ReservationHandle;
-    try {
-      const reserveRes = await budgetLedger.reserve({
-        teamId: identity.teamId,
-        requestId,
-        tokenLimit,
-        microInrLimit,
-        estimatedTokens: estimate.totalCeiling,
-        estimatedMicroInr,
-      });
-
-      if (!reserveRes.allowed) {
-        deps.traceBuffer.tryOffer({
-          schemaVersion: 2,
-          eventId: `evt_${randomUUID()}`,
-          requestId,
-          teamId: identity.teamId,
-          teamSlug: identity.teamSlug,
-          route: "/v1/chat/completions",
-          environment: envName,
-          requestedModel,
-          routingPolicy: plan.policy,
-          routingReason: reserveRes.message,
-          startedAtIso,
-          finishedAtIso: new Date(clock.now()).toISOString(),
-          totalDurationMs: Math.max(0, clock.now() - startClockMs),
-          gatewayStatus: "error",
-          finishReason: null,
-          errorCode: reserveRes.code,
-          streamed: wantsStream,
-          usedFallback: false,
-          finalProvider: null,
-          cacheDecision,
-          cacheEligible: false,
-          redactionCounts,
-          promptTokens: null,
-          completionTokens: null,
-          totalTokens: null,
-          costMicroInr: 0,
-          usagePending: false,
-          costStatus: "confirmed_zero",
-          limitResetAtIso: reserveRes.resetAtIso,
-          attempts: [],
-        });
-        return sendError(
-          reply,
-          429,
-          requestId,
-          reserveRes.code,
-          "rate_limit_error",
-          reserveRes.message,
-          {
-            retryAfterSeconds: reserveRes.retryAfterSeconds,
-            resetAtIso: reserveRes.resetAtIso,
-          },
-        );
-      }
-      reservation = reserveRes.reservation;
-    } catch {
-      return sendError(
-        reply,
-        503,
-        requestId,
-        "budget_ledger_unavailable",
-        "server_error",
-        "Budget accounting ledger is unavailable; request rejected safely.",
-      );
-    }
-
     const chaosFailProvider = parseChaosFailProvider(
       request.headers["x-tomato-chaos"],
       evalEnabled,
@@ -784,7 +1097,19 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     let anyPending = false;
     let anyUnpriced = false;
 
-    const breakerState = { emitted: false };
+    const validationMeta = {
+      schemaStatus: (compiledValidator !== null
+        ? "skipped_error"
+        : "not_requested") as SchemaValidationStatus,
+      finalStatus: (compiledValidator !== null
+        ? "skipped"
+        : "not_requested") as FinalValidationStatus,
+      repairAttempted: false,
+      repairCostMicroInr: null as number | null,
+      repairDurationMs: null as number | null,
+    };
+
+    const traceState = { emitted: false };
     const emitTerminalEvent = (params: {
       gatewayStatus: TraceEventV2["gatewayStatus"];
       finishReason: string | null;
@@ -793,9 +1118,10 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       promptTokens: number | null;
       completionTokens: number | null;
       totalTokens: number | null;
+      limitResetAtIso?: string | null;
     }) => {
-      if (breakerState.emitted) return;
-      breakerState.emitted = true;
+      if (traceState.emitted) return;
+      traceState.emitted = true;
 
       const usedFallback =
         params.gatewayStatus === "delivered" &&
@@ -818,6 +1144,8 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         teamId: identity.teamId,
         teamSlug: identity.teamSlug,
         route: "/v1/chat/completions",
+        routeKey: pinnedRouteKey,
+        routeVersion: pinnedRouteVersion,
         environment: envName,
         requestedModel,
         routingPolicy: plan.policy,
@@ -840,7 +1168,14 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         costMicroInr: anyPending || anyUnpriced ? null : aggregatedCostMicroInr,
         usagePending: anyPending,
         costStatus,
-        limitResetAtIso: null,
+        limitResetAtIso: params.limitResetAtIso ?? null,
+        policyDecision: "allowed" satisfies PolicyDecision,
+        policyCode: "allowed",
+        schemaValidationStatus: validationMeta.schemaStatus,
+        repairAttempted: validationMeta.repairAttempted,
+        repairCostMicroInr: validationMeta.repairCostMicroInr,
+        repairDurationMs: validationMeta.repairDurationMs,
+        finalValidationStatus: validationMeta.finalStatus,
         attempts: recordedAttempts,
       });
     };
@@ -858,6 +1193,411 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       }
     };
 
+    /**
+     * Reserves independent budget capacity against the actual candidate and its pinned
+     * pricing revision immediately before a real provider dispatch.
+     */
+    const reserveForDispatch = async (params: {
+      attemptId: string;
+      attemptKind: AttemptKind;
+      candidate: RouteCandidate;
+      price: PriceRevision | null;
+      payload: ChatCompletionRequest;
+    }): Promise<
+      | { ok: true; reservation: ReservationHandle }
+      | {
+          ok: false;
+          status: 429 | 503;
+          code: string;
+          type: string;
+          message: string;
+          retryAfterSeconds?: number;
+          resetAtIso?: string;
+        }
+    > => {
+      if (microInrLimit !== null && microInrLimit > 0 && !params.price) {
+        anyUnpriced = true;
+        return {
+          ok: false,
+          status: 503,
+          code: "pricing_unavailable",
+          type: "server_error",
+          message:
+            "Pricing revision is missing for this INR-capped candidate; dispatch rejected safely.",
+        };
+      }
+
+      const estimate = estimateConservativeTokens({
+        messages: params.payload.messages,
+        tools: params.payload.tools,
+        maxCompletionTokens: params.payload.max_tokens ?? maxCompletionTokens,
+      });
+      const estimatedMicroInr = params.price
+        ? computeCostMicroInr({
+            promptTokens: estimate.estimatedPromptTokens,
+            completionTokens: estimate.maxCompletionTokens,
+            price: params.price,
+          })
+        : 0;
+
+      try {
+        const res = await budgetLedger.reserve({
+          teamId: identity.teamId,
+          requestId,
+          attemptId: params.attemptId,
+          attemptKind: params.attemptKind,
+          priceRevisionId: params.price?.id ?? null,
+          fxRevision: params.price?.fxRevision ?? null,
+          tokenLimit,
+          microInrLimit,
+          estimatedTokens: estimate.totalCeiling,
+          estimatedMicroInr,
+        });
+        if (!res.allowed) {
+          return {
+            ok: false,
+            status: 429,
+            code: res.code,
+            type: "rate_limit_error",
+            message: res.message,
+            retryAfterSeconds: res.retryAfterSeconds,
+            resetAtIso: res.resetAtIso,
+          };
+        }
+        return { ok: true, reservation: res.reservation };
+      } catch {
+        return {
+          ok: false,
+          status: 503,
+          code: "budget_ledger_unavailable",
+          type: "server_error",
+          message:
+            "Budget accounting ledger is unavailable; dispatch rejected safely.",
+        };
+      }
+    };
+
+    const settleAndFinalize = async (params: {
+      attemptId: string;
+      attemptKind: AttemptKind;
+      reservation: ReservationHandle;
+      candidate: RouteCandidate;
+      price: PriceRevision | null;
+      promptTokens: number | null;
+      completionTokens: number | null;
+      totalTokens: number | null;
+      billable: boolean;
+      uncertainOrMissingUsage: boolean;
+    }): Promise<{
+      status: "settled" | "pending" | "unpriced" | "not_billable";
+      costMicroInr: number | null;
+    }> => {
+      try {
+        const settled = await budgetLedger.settleAttempt({
+          attemptId: params.attemptId,
+          attemptKind: params.attemptKind,
+          reservationId: params.reservation.id,
+          teamId: identity.teamId,
+          requestId,
+          periodKey: params.reservation.periodKey,
+          provider: params.candidate.provider,
+          model: params.candidate.model,
+          price: params.price,
+          promptTokens: params.promptTokens,
+          completionTokens: params.completionTokens,
+          totalTokens: params.totalTokens,
+          billable: params.billable,
+          uncertainOrMissingUsage: params.uncertainOrMissingUsage,
+        });
+        recordSettlement(settled);
+        // Only finalize if settled/not_billable/unpriced; pending holds stay locked durably!
+        if (settled.status !== "pending") {
+          await budgetLedger.finalizeReservation(params.reservation.id).catch(() => {
+            // Leave open hold for reconciliation recovery if finalization fails.
+          });
+        }
+        return settled;
+      } catch {
+        // Settlement storage failed: do NOT release reservation! Preserve hold for reconciliation.
+        anyPending = true;
+        return { status: "pending", costMicroInr: null };
+      }
+    };
+
+    /**
+     * Performs EXACTLY ONE semantic repair call for a completed response that failed
+     * local Ajv JSON schema validation.
+     * - Same approved model, NO executable tools.
+     * - Fresh privacy redaction + blocked-topic check.
+     * - Fresh independent budget reservation (attemptKind: "repair").
+     * - Original request deadline, NO extra RPM charge, NO recursive repair loop.
+     */
+    const runSemanticRepair = async (params: {
+      candidate: RouteCandidate;
+      adapter: ProviderAdapter;
+      price: PriceRevision | null;
+      validator: CompiledSchemaValidator;
+      diagnostics: readonly string[];
+      responseFormatSpec: Record<string, unknown>;
+    }): Promise<
+      | {
+          ok: true;
+          body: Record<string, unknown>;
+          content: string;
+          finishReason: string;
+          usage: {
+            promptTokens: number | null;
+            completionTokens: number | null;
+            totalTokens: number | null;
+          };
+        }
+      | {
+          ok: false;
+          status: number;
+          code: string;
+          type: string;
+          message: string;
+          retryAfterSeconds?: number;
+          resetAtIso?: string;
+        }
+    > => {
+      validationMeta.repairAttempted = true;
+
+      const remainingMs = deadlineMs - clock.now();
+      if (remainingMs <= 0) {
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: 504,
+          code: "gateway_deadline_exceeded",
+          type: "timeout_error",
+          message: "Request deadline expired before schema repair could run.",
+        };
+      }
+
+      const safeDiagnostics = params.diagnostics
+        .slice(0, 6)
+        .map((d) => sanitizeDiagnostic(d, 120))
+        .join("; ");
+
+      const repairBaseMessages = [
+        ...outboundBase.messages,
+        {
+          role: "user",
+          content: `Your previous response failed JSON schema validation (${params.validator.name}): ${safeDiagnostics}. Respond with ONLY a valid JSON object matching the required schema, with no prose or markdown fences.`,
+        },
+      ];
+
+      // Remove tools completely during repair and force non-stream JSON completion.
+      const repairPayloadCandidate: Record<string, unknown> = {
+        model: params.candidate.model,
+        messages: repairBaseMessages,
+        stream: false,
+        response_format: params.responseFormatSpec,
+        ...(hasBudgetCap ? { max_tokens: maxCompletionTokens } : {}),
+        ...(typeof outboundBase.temperature === "number"
+          ? { temperature: outboundBase.temperature }
+          : {}),
+      };
+
+      const repairRedaction = redactPayload(repairPayloadCandidate);
+      addRedactionCounts(redactionCounts, repairRedaction.counts);
+      const repairOutbound = repairRedaction.redacted as ChatCompletionRequest;
+
+      const repairPolicy = checkBlockedTopics(repairOutbound, identity.blockedTopics);
+      if (!repairPolicy.allowed) {
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: 403,
+          code: "blocked_topic_policy",
+          type: "policy_error",
+          message: "Repair request was rejected by the team's blocked-topic policy.",
+        };
+      }
+
+      const repairAttemptId = `att_${randomUUID()}`;
+      const repairReserve = await reserveForDispatch({
+        attemptId: repairAttemptId,
+        attemptKind: "repair",
+        candidate: params.candidate,
+        price: params.price,
+        payload: repairOutbound,
+      });
+      if (!repairReserve.ok) {
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: repairReserve.status,
+          code: repairReserve.code,
+          type: repairReserve.type,
+          message: repairReserve.message,
+          ...(repairReserve.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: repairReserve.retryAfterSeconds }
+            : {}),
+          ...(repairReserve.resetAtIso ? { resetAtIso: repairReserve.resetAtIso } : {}),
+        };
+      }
+
+      const repairAbort = new AbortController();
+      const onCallerAbort = () => repairAbort.abort(callerAbort.signal.reason);
+      callerAbort.signal.addEventListener("abort", onCallerAbort, { once: true });
+      const repairTimer = setTimeout(() => {
+        repairAbort.abort(new DOMException("Repair timeout", "TimeoutError"));
+      }, Math.max(1, remainingMs));
+
+      const repairStartMs = clock.now();
+      const repairRes = await params.adapter.chatCompletions(repairOutbound, {
+        signal: repairAbort.signal,
+        requestId,
+      });
+      clearTimeout(repairTimer);
+      callerAbort.signal.removeEventListener("abort", onCallerAbort);
+      const repairDurationMs = Math.max(0, clock.now() - repairStartMs);
+      validationMeta.repairDurationMs = repairDurationMs;
+
+      if (!repairRes.ok) {
+        const uncertain =
+          repairRes.error.uncertainAfterDispatch === true || isCallerAborted();
+        await settleAndFinalize({
+          attemptId: repairAttemptId,
+          attemptKind: "repair",
+          reservation: repairReserve.reservation,
+          candidate: params.candidate,
+          price: params.price,
+          promptTokens: null,
+          completionTokens: null,
+          totalTokens: null,
+          billable: uncertain,
+          uncertainOrMissingUsage: uncertain,
+        });
+        recordedAttempts.push({
+          attemptId: repairAttemptId,
+          ordinal: recordedAttempts.length + 1,
+          attemptKind: "repair",
+          provider: params.candidate.provider,
+          model: params.candidate.model,
+          statusCode: repairRes.error.statusCode,
+          durationMs: repairDurationMs,
+          timeToFirstTokenMs: null,
+          outcome: repairRes.error.outcome,
+          errorCode: repairRes.error.errorCode,
+          isFallback: false,
+          synthetic: false,
+        });
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: isCallerAborted() ? 499 : repairRes.error.statusCode,
+          code: isCallerAborted() ? "client_cancelled" : repairRes.error.errorCode,
+          type: "upstream_error",
+          message: isCallerAborted()
+            ? "Request cancelled during schema repair."
+            : "Schema repair attempt failed at upstream provider.",
+        };
+      }
+
+      if (repairRes.mode !== "json") {
+        await settleAndFinalize({
+          attemptId: repairAttemptId,
+          attemptKind: "repair",
+          reservation: repairReserve.reservation,
+          candidate: params.candidate,
+          price: params.price,
+          promptTokens: null,
+          completionTokens: null,
+          totalTokens: null,
+          billable: true,
+          uncertainOrMissingUsage: true,
+        });
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: 502,
+          code: "schema_repair_unexpected_mode",
+          type: "upstream_error",
+          message: "Schema repair returned an unexpected response format.",
+        };
+      }
+
+      const settledRepair = await settleAndFinalize({
+        attemptId: repairAttemptId,
+        attemptKind: "repair",
+        reservation: repairReserve.reservation,
+        candidate: params.candidate,
+        price: params.price,
+        promptTokens: repairRes.usage.promptTokens,
+        completionTokens: repairRes.usage.completionTokens,
+        totalTokens: repairRes.usage.totalTokens,
+        billable: true,
+        uncertainOrMissingUsage:
+          repairRes.usage.promptTokens === null ||
+          repairRes.usage.completionTokens === null,
+      });
+      validationMeta.repairCostMicroInr = settledRepair.costMicroInr;
+
+      recordedAttempts.push({
+        attemptId: repairAttemptId,
+        ordinal: recordedAttempts.length + 1,
+        attemptKind: "repair",
+        provider: params.candidate.provider,
+        model: params.candidate.model,
+        statusCode: repairRes.statusCode,
+        durationMs: repairDurationMs,
+        timeToFirstTokenMs: null,
+        outcome: "ok",
+        errorCode: null,
+        isFallback: false,
+        synthetic: false,
+      });
+
+      const repairedChoice = extractChoiceContent(repairRes.body);
+      if (repairedChoice.refused) {
+        validationMeta.schemaStatus = "refused";
+        validationMeta.finalStatus = "refused";
+        return {
+          ok: false,
+          status: 502,
+          code: "schema_validation_failed",
+          type: "validation_error",
+          message:
+            "Model refused the schema repair request; no valid JSON output produced.",
+        };
+      }
+
+      const repairedValidation = validateJsonOutput(
+        repairedChoice.content,
+        params.validator,
+      );
+      if (!repairedValidation.valid) {
+        validationMeta.schemaStatus = "invalid_failed";
+        validationMeta.finalStatus = "invalid";
+        return {
+          ok: false,
+          status: 502,
+          code: "schema_validation_failed",
+          type: "validation_error",
+          message:
+            "Model output remained invalid against the requested JSON schema after one repair attempt.",
+        };
+      }
+
+      validationMeta.schemaStatus = "invalid_repaired";
+      validationMeta.finalStatus = "valid";
+      return {
+        ok: true,
+        body: repairRes.body,
+        content: repairedValidation.rawJson,
+        finishReason: repairedChoice.finishReason ?? "stop",
+        usage: repairRes.usage,
+      };
+    };
+
     try {
       for (let idx = 0; idx < plan.selected.length; idx += 1) {
         if (recordedAttempts.length >= maxTotalAttempts) break;
@@ -871,27 +1611,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
           pricesByCandidate.get(`${candidate.provider}:${candidate.model}`) ??
           null;
 
-        // Chaos hook: request-scoped synthetic failure; zero charge, zero breaker impact.
+        // Chaos hook: request-scoped synthetic failure; zero charge, zero reservation, zero breaker impact.
         if (chaosFailProvider === candidate.provider) {
           const attemptId = `att_${randomUUID()}`;
-          await budgetLedger.settleAttempt({
-            attemptId,
-            reservationId: reservation.id,
-            teamId: identity.teamId,
-            requestId,
-            periodKey: reservation.periodKey,
-            provider: candidate.provider,
-            model: candidate.model,
-            price: candidatePrice,
-            promptTokens: null,
-            completionTokens: null,
-            totalTokens: null,
-            billable: false,
-            uncertainOrMissingUsage: false,
-          });
           recordedAttempts.push({
             attemptId,
             ordinal: recordedAttempts.length + 1,
+            attemptKind: idx > 0 ? "fallback" : "primary",
             provider: candidate.provider,
             model: candidate.model,
             statusCode: 503,
@@ -920,6 +1646,9 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         const attemptsBudget = Math.max(1, maxAttemptsForCandidate);
 
         for (let localTry = 1; localTry <= attemptsBudget; localTry += 1) {
+          const attemptKind: AttemptKind =
+            idx > 0 ? "fallback" : localTry > 1 ? "retry" : "primary";
+
           if (isCallerAborted()) {
             emitTerminalEvent({
               gatewayStatus: "error",
@@ -944,24 +1673,10 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
           const acquire = await breaker.acquire(cbKey);
           if (!acquire.allowed) {
             const attemptId = `att_${randomUUID()}`;
-            await budgetLedger.settleAttempt({
-              attemptId,
-              reservationId: reservation.id,
-              teamId: identity.teamId,
-              requestId,
-              periodKey: reservation.periodKey,
-              provider: candidate.provider,
-              model: candidate.model,
-              price: candidatePrice,
-              promptTokens: null,
-              completionTokens: null,
-              totalTokens: null,
-              billable: false,
-              uncertainOrMissingUsage: false,
-            });
             recordedAttempts.push({
               attemptId,
               ordinal: recordedAttempts.length + 1,
+              attemptKind,
               provider: candidate.provider,
               model: candidate.model,
               statusCode: 503,
@@ -977,6 +1692,57 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
             lastErrorMessage = `Circuit breaker open for ${candidate.provider}.`;
             break;
           }
+
+          const attemptId = `att_${randomUUID()}`;
+          const candidateOutbound: ChatCompletionRequest = {
+            ...outboundBase,
+            model: candidate.model,
+          };
+
+          // Phase A fix: reserve independently for THIS candidate and pinned price revision
+          // immediately before real provider dispatch!
+          const reserveOutcome = await reserveForDispatch({
+            attemptId,
+            attemptKind,
+            candidate,
+            price: candidatePrice,
+            payload: candidateOutbound,
+          });
+          if (!reserveOutcome.ok) {
+            await breaker.recordSuccess(cbKey, {
+              epoch: acquire.epoch,
+              probeLeaseToken: acquire.probeLeaseToken,
+            }).catch(() => {
+              // Do not penalize provider health on local budget/pricing rejection.
+            });
+            emitTerminalEvent({
+              gatewayStatus: "error",
+              finishReason: null,
+              errorCode: reserveOutcome.code,
+              finalProvider: null,
+              promptTokens: null,
+              completionTokens: null,
+              totalTokens: null,
+              limitResetAtIso: reserveOutcome.resetAtIso ?? null,
+            });
+            return await sendError(
+              reply,
+              reserveOutcome.status,
+              requestId,
+              reserveOutcome.code,
+              reserveOutcome.type,
+              reserveOutcome.message,
+              {
+                ...(reserveOutcome.retryAfterSeconds !== undefined
+                  ? { retryAfterSeconds: reserveOutcome.retryAfterSeconds }
+                  : {}),
+                ...(reserveOutcome.resetAtIso
+                  ? { resetAtIso: reserveOutcome.resetAtIso }
+                  : {}),
+              },
+            );
+          }
+          const reservation = reserveOutcome.reservation;
 
           // Separate first-event deadline leaves room for fallback when primary stalls.
           const attemptFirstEventBudgetMs = Math.max(
@@ -1017,7 +1783,10 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
           };
           const resetIdleTimer = () => {
             clearIdleTimer();
-            const left = Math.max(1, Math.min(idleTimeoutMs, deadlineMs - clock.now()));
+            const left = Math.max(
+              1,
+              Math.min(idleTimeoutMs, deadlineMs - clock.now()),
+            );
             idleTimer = setTimeout(() => {
               attemptAbort.abort(
                 new DOMException("Stream idle timeout", "TimeoutError"),
@@ -1031,16 +1800,48 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
             callerAbort.signal.removeEventListener("abort", onCallerAbort);
           };
 
-          const attemptId = `att_${randomUUID()}`;
           const attemptStartMs = clock.now();
-          const result = await adapter.chatCompletions(
-            { ...outboundBase, model: candidate.model },
-            { signal: attemptAbort.signal, requestId },
-          );
+          const result = await adapter.chatCompletions(candidateOutbound, {
+            signal: attemptAbort.signal,
+            requestId,
+          });
 
           if (!result.ok) {
             clearAttemptTimers();
             const durationMs = Math.max(0, clock.now() - attemptStartMs);
+            // Phase A fix: timeouts, network loss, unreadable 2xx responses, and post-dispatch
+            // cancellation are UNCERTAIN and retain a durable pending_hold!
+            const uncertain =
+              result.error.uncertainAfterDispatch === true || isCallerAborted();
+
+            await settleAndFinalize({
+              attemptId,
+              attemptKind,
+              reservation,
+              candidate,
+              price: candidatePrice,
+              promptTokens: null,
+              completionTokens: null,
+              totalTokens: null,
+              billable: uncertain,
+              uncertainOrMissingUsage: uncertain,
+            });
+
+            recordedAttempts.push({
+              attemptId,
+              ordinal: recordedAttempts.length + 1,
+              attemptKind,
+              provider: candidate.provider,
+              model: candidate.model,
+              statusCode: result.error.statusCode,
+              durationMs,
+              timeToFirstTokenMs: null,
+              outcome: result.error.outcome,
+              errorCode: result.error.errorCode,
+              isFallback: idx > 0,
+              synthetic: false,
+            });
+
             if (isCallerAborted()) {
               emitTerminalEvent({
                 gatewayStatus: "error",
@@ -1061,36 +1862,6 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               });
             }
 
-            // Confirmed pre-dispatch/HTTP failure -> not billable.
-            await budgetLedger.settleAttempt({
-              attemptId,
-              reservationId: reservation.id,
-              teamId: identity.teamId,
-              requestId,
-              periodKey: reservation.periodKey,
-              provider: candidate.provider,
-              model: candidate.model,
-              price: candidatePrice,
-              promptTokens: null,
-              completionTokens: null,
-              totalTokens: null,
-              billable: false,
-              uncertainOrMissingUsage: false,
-            });
-
-            recordedAttempts.push({
-              attemptId,
-              ordinal: recordedAttempts.length + 1,
-              provider: candidate.provider,
-              model: candidate.model,
-              statusCode: result.error.statusCode,
-              durationMs,
-              timeToFirstTokenMs: null,
-              outcome: result.error.outcome,
-              errorCode: result.error.errorCode,
-              isFallback: idx > 0,
-              synthetic: false,
-            });
             lastErrorStatus = result.error.statusCode;
             lastErrorCode = result.error.errorCode;
             lastErrorMessage = result.error.message;
@@ -1158,14 +1929,11 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               epoch: acquire.epoch,
               probeLeaseToken: acquire.probeLeaseToken,
             });
-            const settlement = await budgetLedger.settleAttempt({
+            await settleAndFinalize({
               attemptId,
-              reservationId: reservation.id,
-              teamId: identity.teamId,
-              requestId,
-              periodKey: reservation.periodKey,
-              provider: candidate.provider,
-              model: candidate.model,
+              attemptKind,
+              reservation,
+              candidate,
               price: candidatePrice,
               promptTokens: result.usage.promptTokens,
               completionTokens: result.usage.completionTokens,
@@ -1175,11 +1943,11 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
                 result.usage.promptTokens === null ||
                 result.usage.completionTokens === null,
             });
-            recordSettlement(settlement);
 
             recordedAttempts.push({
               attemptId,
               ordinal: recordedAttempts.length + 1,
+              attemptKind,
               provider: candidate.provider,
               model: candidate.model,
               statusCode: result.statusCode,
@@ -1190,22 +1958,375 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               isFallback: idx > 0,
               synthetic: false,
             });
+
+            // Non-schema request: return directly.
+            if (compiledValidator === null || parsedFormat.kind !== "json_schema") {
+              emitTerminalEvent({
+                gatewayStatus: "delivered",
+                finishReason: result.finishReason,
+                errorCode: null,
+                finalProvider: candidate.provider,
+                promptTokens: result.usage.promptTokens,
+                completionTokens: result.usage.completionTokens,
+                totalTokens: result.usage.totalTokens,
+              });
+              return await reply
+                .code(200)
+                .header("x-request-id", requestId)
+                .send(result.body);
+            }
+
+            // Schema-constrained JSON response: validate locally even if provider enforces natively.
+            const firstChoice = extractChoiceContent(result.body);
+            if (firstChoice.refused) {
+              validationMeta.schemaStatus = "refused";
+              validationMeta.finalStatus = "refused";
+              emitTerminalEvent({
+                gatewayStatus: "delivered",
+                finishReason: firstChoice.finishReason,
+                errorCode: null,
+                finalProvider: candidate.provider,
+                promptTokens: result.usage.promptTokens,
+                completionTokens: result.usage.completionTokens,
+                totalTokens: result.usage.totalTokens,
+              });
+              return await reply
+                .code(200)
+                .header("x-request-id", requestId)
+                .send(result.body);
+            }
+
+            const firstCheck = validateJsonOutput(
+              firstChoice.content,
+              compiledValidator,
+            );
+            if (firstCheck.valid) {
+              validationMeta.schemaStatus = "valid";
+              validationMeta.finalStatus = "valid";
+              emitTerminalEvent({
+                gatewayStatus: "delivered",
+                finishReason: firstChoice.finishReason,
+                errorCode: null,
+                finalProvider: candidate.provider,
+                promptTokens: result.usage.promptTokens,
+                completionTokens: result.usage.completionTokens,
+                totalTokens: result.usage.totalTokens,
+              });
+              return await reply
+                .code(200)
+                .header("x-request-id", requestId)
+                .send(result.body);
+            }
+
+            // Perform EXACTLY ONE automatic semantic repair attempt on the same approved model.
+            const repairOutcome = await runSemanticRepair({
+              candidate,
+              adapter,
+              price: candidatePrice,
+              validator: compiledValidator,
+              diagnostics: firstCheck.diagnostics,
+              responseFormatSpec: parsedFormat.spec as unknown as Record<string, unknown>,
+            });
+            if (!repairOutcome.ok) {
+              emitTerminalEvent({
+                gatewayStatus: "error",
+                finishReason: null,
+                errorCode: repairOutcome.code,
+                finalProvider: candidate.provider,
+                promptTokens: result.usage.promptTokens,
+                completionTokens: result.usage.completionTokens,
+                totalTokens: result.usage.totalTokens,
+                limitResetAtIso: repairOutcome.resetAtIso ?? null,
+              });
+              return await sendError(
+                reply,
+                repairOutcome.status,
+                requestId,
+                repairOutcome.code,
+                repairOutcome.type,
+                repairOutcome.message,
+                {
+                  ...(repairOutcome.retryAfterSeconds !== undefined
+                    ? { retryAfterSeconds: repairOutcome.retryAfterSeconds }
+                    : {}),
+                  ...(repairOutcome.resetAtIso
+                    ? { resetAtIso: repairOutcome.resetAtIso }
+                    : {}),
+                },
+              );
+            }
+
             emitTerminalEvent({
               gatewayStatus: "delivered",
-              finishReason: result.finishReason,
+              finishReason: repairOutcome.finishReason,
               errorCode: null,
               finalProvider: candidate.provider,
-              promptTokens: result.usage.promptTokens,
-              completionTokens: result.usage.completionTokens,
-              totalTokens: result.usage.totalTokens,
+              promptTokens: repairOutcome.usage.promptTokens,
+              completionTokens: repairOutcome.usage.completionTokens,
+              totalTokens: repairOutcome.usage.totalTokens,
             });
             return await reply
               .code(200)
               .header("x-request-id", requestId)
-              .send(result.body);
+              .send(repairOutcome.body);
           }
 
-          // Streaming: wait for FIRST valid forwardable SSE event (heartbeats do NOT clear firstEventTimer!).
+          // Streaming:
+          // - Schema-constrained streaming buffers privately until validated (never precommits HTTP 200 on invalid output).
+          // - Ordinary streaming stays strictly incremental!
+          if (compiledValidator !== null && parsedFormat.kind === "json_schema") {
+            const parser = new IncrementalSseParser();
+            const accumulator = new StreamAccumulator(result.startedAtMs);
+            const reader = result.responseStream.getReader();
+            const allEvents: ParsedSseEvent[] = [];
+            const bufState = {
+              failed: false,
+              errorCode: "stream_truncated",
+              sawDone: false,
+            };
+
+            try {
+              let chunk = await reader.read();
+              while (!chunk.done) {
+                clearFirstEventTimer();
+                resetIdleTimer();
+                const events = parser.push(chunk.value);
+                for (const ev of events) {
+                  accumulator.recordEvent(ev, performance.now());
+                  allEvents.push(ev);
+                  if (ev.isDone) bufState.sawDone = true;
+                }
+                if (bufState.sawDone) break;
+                chunk = await reader.read();
+              }
+              const trailing = parser.flush();
+              for (const ev of trailing) {
+                accumulator.recordEvent(ev, performance.now());
+                allEvents.push(ev);
+                if (ev.isDone) bufState.sawDone = true;
+              }
+              const summary = accumulator.getSummary();
+              if (!bufState.sawDone && summary.finishReason === null) {
+                bufState.failed = true;
+                bufState.errorCode = "stream_truncated";
+              }
+            } catch {
+              bufState.failed = true;
+              bufState.errorCode = isCallerAborted()
+                ? "stream_client_cancelled"
+                : attemptAbort.signal.aborted
+                  ? "stream_timeout"
+                  : "stream_interrupted";
+              try {
+                await reader.cancel();
+              } catch {
+                // Ignore cancel errors.
+              }
+            } finally {
+              clearAttemptTimers();
+            }
+
+            const summary = accumulator.getSummary();
+            if (bufState.failed) {
+              await settleAndFinalize({
+                attemptId,
+                attemptKind,
+                reservation,
+                candidate,
+                price: candidatePrice,
+                promptTokens: summary.usage.promptTokens,
+                completionTokens: summary.usage.completionTokens,
+                totalTokens: summary.usage.totalTokens,
+                billable: true,
+                uncertainOrMissingUsage: true,
+              });
+              recordedAttempts.push({
+                attemptId,
+                ordinal: recordedAttempts.length + 1,
+                attemptKind,
+                provider: candidate.provider,
+                model: candidate.model,
+                statusCode: 502,
+                durationMs: Math.max(0, clock.now() - attemptStartMs),
+                timeToFirstTokenMs: summary.timeToFirstTokenMs,
+                outcome: "interrupted",
+                errorCode: bufState.errorCode,
+                isFallback: idx > 0,
+                synthetic: false,
+              });
+              if (!isCallerAborted()) {
+                await breaker.recordTransientFailure(cbKey, {
+                  epoch: acquire.epoch,
+                  probeLeaseToken: acquire.probeLeaseToken,
+                });
+              }
+              validationMeta.schemaStatus = "interrupted";
+              validationMeta.finalStatus = "interrupted";
+              emitTerminalEvent({
+                gatewayStatus: "interrupted",
+                finishReason: summary.finishReason,
+                errorCode: bufState.errorCode,
+                finalProvider: candidate.provider,
+                promptTokens: summary.usage.promptTokens,
+                completionTokens: summary.usage.completionTokens,
+                totalTokens: summary.usage.totalTokens,
+              });
+              return await sendError(
+                reply,
+                502,
+                requestId,
+                bufState.errorCode,
+                "upstream_error",
+                "Stream interrupted before schema validation could complete.",
+              );
+            }
+
+            await breaker.recordSuccess(cbKey, {
+              epoch: acquire.epoch,
+              probeLeaseToken: acquire.probeLeaseToken,
+            });
+            await settleAndFinalize({
+              attemptId,
+              attemptKind,
+              reservation,
+              candidate,
+              price: candidatePrice,
+              promptTokens: summary.usage.promptTokens,
+              completionTokens: summary.usage.completionTokens,
+              totalTokens: summary.usage.totalTokens,
+              billable: true,
+              uncertainOrMissingUsage:
+                summary.usage.promptTokens === null ||
+                summary.usage.completionTokens === null,
+            });
+            recordedAttempts.push({
+              attemptId,
+              ordinal: recordedAttempts.length + 1,
+              attemptKind,
+              provider: candidate.provider,
+              model: candidate.model,
+              statusCode: result.statusCode,
+              durationMs: Math.max(0, clock.now() - attemptStartMs),
+              timeToFirstTokenMs: summary.timeToFirstTokenMs,
+              outcome: "ok",
+              errorCode: null,
+              isFallback: idx > 0,
+              synthetic: false,
+            });
+
+            const extracted = extractStreamContentAndRefusal(allEvents);
+            if (extracted.refused) {
+              validationMeta.schemaStatus = "refused";
+              validationMeta.finalStatus = "refused";
+              emitTerminalEvent({
+                gatewayStatus: "delivered",
+                finishReason: summary.finishReason ?? "content_filter",
+                errorCode: null,
+                finalProvider: candidate.provider,
+                promptTokens: summary.usage.promptTokens,
+                completionTokens: summary.usage.completionTokens,
+                totalTokens: summary.usage.totalTokens,
+              });
+              reply.hijack();
+              reply.raw.writeHead(200, {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache, no-transform",
+                connection: "keep-alive",
+                "x-accel-buffering": "no",
+                "x-request-id": requestId,
+              });
+              reply.raw.end(
+                buildValidatedSsePayload({
+                  requestId,
+                  model: candidate.model,
+                  content: "",
+                  finishReason: summary.finishReason ?? "content_filter",
+                  usage: summary.usage,
+                }),
+              );
+              return;
+            }
+
+            const check = validateJsonOutput(extracted.content, compiledValidator);
+            let finalContent = check.valid ? check.rawJson : "";
+            let finalFinish = summary.finishReason ?? "stop";
+            let finalUsage = summary.usage;
+
+            if (check.valid) {
+              validationMeta.schemaStatus = "valid";
+              validationMeta.finalStatus = "valid";
+            } else {
+              const repairOutcome = await runSemanticRepair({
+                candidate,
+                adapter,
+                price: candidatePrice,
+                validator: compiledValidator,
+                diagnostics: check.diagnostics,
+                responseFormatSpec: parsedFormat.spec as unknown as Record<string, unknown>,
+              });
+              if (!repairOutcome.ok) {
+                emitTerminalEvent({
+                  gatewayStatus: "error",
+                  finishReason: null,
+                  errorCode: repairOutcome.code,
+                  finalProvider: candidate.provider,
+                  promptTokens: summary.usage.promptTokens,
+                  completionTokens: summary.usage.completionTokens,
+                  totalTokens: summary.usage.totalTokens,
+                  limitResetAtIso: repairOutcome.resetAtIso ?? null,
+                });
+                return await sendError(
+                  reply,
+                  repairOutcome.status,
+                  requestId,
+                  repairOutcome.code,
+                  repairOutcome.type,
+                  repairOutcome.message,
+                  {
+                    ...(repairOutcome.retryAfterSeconds !== undefined
+                      ? { retryAfterSeconds: repairOutcome.retryAfterSeconds }
+                      : {}),
+                    ...(repairOutcome.resetAtIso
+                      ? { resetAtIso: repairOutcome.resetAtIso }
+                      : {}),
+                  },
+                );
+              }
+              finalContent = repairOutcome.content;
+              finalFinish = repairOutcome.finishReason;
+              finalUsage = repairOutcome.usage;
+            }
+
+            emitTerminalEvent({
+              gatewayStatus: "delivered",
+              finishReason: finalFinish,
+              errorCode: null,
+              finalProvider: candidate.provider,
+              promptTokens: finalUsage.promptTokens,
+              completionTokens: finalUsage.completionTokens,
+              totalTokens: finalUsage.totalTokens,
+            });
+            reply.hijack();
+            reply.raw.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              connection: "keep-alive",
+              "x-accel-buffering": "no",
+              "x-request-id": requestId,
+            });
+            reply.raw.end(
+              buildValidatedSsePayload({
+                requestId,
+                model: candidate.model,
+                content: finalContent,
+                finishReason: finalFinish,
+                usage: finalUsage,
+              }),
+            );
+            return;
+          }
+
+          // Ordinary streaming: wait for FIRST valid forwardable SSE event (heartbeats do NOT clear firstEventTimer!).
           const parser = new IncrementalSseParser();
           const accumulator = new StreamAccumulator(result.startedAtMs);
           const reader = result.responseStream.getReader();
@@ -1257,6 +2378,39 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
             } catch {
               // Ignore cancel errors.
             }
+            const uncertain =
+              preCommit.errorCode === "stream_first_event_timeout" ||
+              preCommit.errorCode === "stream_error_before_commit" ||
+              isCallerAborted();
+
+            await settleAndFinalize({
+              attemptId,
+              attemptKind,
+              reservation,
+              candidate,
+              price: candidatePrice,
+              promptTokens: null,
+              completionTokens: null,
+              totalTokens: null,
+              billable: uncertain,
+              uncertainOrMissingUsage: uncertain,
+            });
+
+            recordedAttempts.push({
+              attemptId,
+              ordinal: recordedAttempts.length + 1,
+              attemptKind,
+              provider: candidate.provider,
+              model: candidate.model,
+              statusCode: 502,
+              durationMs: Math.max(0, clock.now() - attemptStartMs),
+              timeToFirstTokenMs: null,
+              outcome: "transient_error",
+              errorCode: preCommit.errorCode,
+              isFallback: idx > 0,
+              synthetic: false,
+            });
+
             if (isCallerAborted()) {
               emitTerminalEvent({
                 gatewayStatus: "error",
@@ -1273,42 +2427,10 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               epoch: acquire.epoch,
               probeLeaseToken: acquire.probeLeaseToken,
             });
-            // Pre-commit stream failure -> mark pending if stalled/uncertain, not_billable if clean EOF empty.
-            const uncertain = preCommit.errorCode === "stream_first_event_timeout";
-            const settlement = await budgetLedger.settleAttempt({
-              attemptId,
-              reservationId: reservation.id,
-              teamId: identity.teamId,
-              requestId,
-              periodKey: reservation.periodKey,
-              provider: candidate.provider,
-              model: candidate.model,
-              price: candidatePrice,
-              promptTokens: null,
-              completionTokens: null,
-              totalTokens: null,
-              billable: uncertain,
-              uncertainOrMissingUsage: uncertain,
-            });
-            recordSettlement(settlement);
 
-            recordedAttempts.push({
-              attemptId,
-              ordinal: recordedAttempts.length + 1,
-              provider: candidate.provider,
-              model: candidate.model,
-              statusCode: 502,
-              durationMs: Math.max(0, clock.now() - attemptStartMs),
-              timeToFirstTokenMs: null,
-              outcome: "transient_error",
-              errorCode: preCommit.errorCode,
-              isFallback: idx > 0,
-              synthetic: false,
-            });
             lastErrorStatus = 502;
             lastErrorCode = preCommit.errorCode;
             lastErrorMessage = `Upstream stream (${candidate.provider}) failed before emitting content.`;
-            // If first-event timed out and we have a backup, move straight to backup to preserve latency budget!
             if (uncertain && hasBackup) {
               break;
             }
@@ -1450,14 +2572,11 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               });
             }
 
-            const settlement = await budgetLedger.settleAttempt({
+            await settleAndFinalize({
               attemptId,
-              reservationId: reservation.id,
-              teamId: identity.teamId,
-              requestId,
-              periodKey: reservation.periodKey,
-              provider: candidate.provider,
-              model: candidate.model,
+              attemptKind,
+              reservation,
+              candidate,
               price: candidatePrice,
               promptTokens: summary.usage.promptTokens,
               completionTokens: summary.usage.completionTokens,
@@ -1468,11 +2587,11 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
                 summary.usage.promptTokens === null ||
                 summary.usage.completionTokens === null,
             });
-            recordSettlement(settlement);
 
             recordedAttempts.push({
               attemptId,
               ordinal: recordedAttempts.length + 1,
+              attemptKind,
               provider: candidate.provider,
               model: candidate.model,
               statusCode: result.statusCode,
@@ -1517,10 +2636,6 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       );
     } finally {
       cleanupClientListeners();
-      // Always release confirmed unused reservation (retains hold automatically if any attempt is pending).
-      await budgetLedger.finalizeReservation(reservation.id).catch(() => {
-        // Alerting hook will observe stale open holds during reconciliation.
-      });
     }
   });
 

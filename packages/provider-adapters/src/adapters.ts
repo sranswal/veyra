@@ -66,12 +66,14 @@ function createOpenAiCompatibleAdapter(
                 errorCode: "provider_timeout_or_aborted",
                 message: `Request to ${provider} timed out or was cancelled.`,
                 outcome: "timeout",
+                uncertainAfterDispatch: true,
               }
             : {
                 statusCode: 502,
                 errorCode: "provider_network_error",
                 message: `Could not reach upstream provider (${provider}).`,
                 outcome: "transient_error",
+                uncertainAfterDispatch: true,
               },
         };
       }
@@ -97,6 +99,7 @@ function createOpenAiCompatibleAdapter(
           // Ignore cancellation errors on non-OK bodies.
         }
         const normalized = normalizeUpstreamError(response.status, provider);
+        normalized.uncertainAfterDispatch = false;
         if (retryAfterMs !== null) {
           normalized.retryAfterMs = retryAfterMs;
         }
@@ -121,6 +124,7 @@ function createOpenAiCompatibleAdapter(
               errorCode: "provider_empty_stream",
               message: `Upstream provider (${provider}) returned an empty stream.`,
               outcome: "transient_error",
+              uncertainAfterDispatch: true,
             },
           };
         }
@@ -149,6 +153,7 @@ function createOpenAiCompatibleAdapter(
             errorCode: "provider_malformed_json",
             message: `Upstream provider (${provider}) returned invalid JSON.`,
             outcome: "transient_error",
+            uncertainAfterDispatch: true,
           },
         };
       }
@@ -168,6 +173,7 @@ function createOpenAiCompatibleAdapter(
             errorCode: "provider_malformed_json",
             message: `Upstream provider (${provider}) returned an unexpected payload shape.`,
             outcome: "transient_error",
+            uncertainAfterDispatch: true,
           },
         };
       }
