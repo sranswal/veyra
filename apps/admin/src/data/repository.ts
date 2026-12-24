@@ -44,6 +44,7 @@ export interface FetchOptions {
   outcome?: ActivityOutcomeFilter;
   provider?: ProviderId | "all";
   providerMode?: "final" | "attempted";
+  routeKey?: string | null;
   sort?: "time_desc" | "duration_desc" | "cost_desc";
 }
 
@@ -305,6 +306,9 @@ export function createLiveActivityRepository(): ActivityRepository {
       }
       if (options?.providerMode) {
         sp.set("providerMode", options.providerMode);
+      }
+      if (options?.routeKey && options.routeKey !== "all") {
+        sp.set("routeKey", options.routeKey);
       }
       if (options?.sort) {
         sp.set("sort", options.sort);

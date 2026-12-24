@@ -560,13 +560,14 @@ export function createIsolatedChaosRunner(options: {
       const gwTotalMs = trace?.totalDurationMs ?? totalDurationMs;
       const gwTtft =
         trace?.attempts.find((a) => a.timeToFirstTokenMs !== null)?.timeToFirstTokenMs ?? null;
-      // Keep TTFT and Total on the same monotonic clock (never show client-overhead TTFT > gateway Total).
-      const reportedFirstEventMs =
-        gwTtft !== null
+      // Display first-token time ONLY for real streamed responses; non-stream shows total duration.
+      const reportedFirstEventMs = wantsStream
+        ? gwTtft !== null
           ? gwTtft
           : firstEventMs !== null
             ? Math.min(firstEventMs, gwTotalMs)
-            : null;
+            : null
+        : null;
 
       return {
         runLabel: params.label,

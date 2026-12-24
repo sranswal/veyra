@@ -9,13 +9,8 @@ import {
   createOpenAiAdapter,
   type ProviderAdapter,
 } from "@veyra/provider-adapters";
-import { createPostgresBudgetLedger } from "./accounting.js";
-import { createPostgresKeyAuthenticator } from "./auth.js";
-import { createRedisCircuitBreaker } from "./breaker.js";
 import { systemClock } from "./clock.js";
-import { createPostgresEvalTeamProvisioner } from "./evalTeams.js";
-import { createRedisRateLimiter } from "./rateLimiter.js";
-import { buildGatewayServer } from "./server.js";
+import { createGatewayRuntime } from "./runtime.js";
 import {
   createRedisStreamPublisher,
   NonBlockingTraceBuffer,
@@ -105,34 +100,19 @@ async function main() {
     publisher: createRedisStreamPublisher(redis, streamKey),
   });
 
-  // Production runtime ALWAYS uses atomic Redis + PostgreSQL adapters (zero silent memory fallback).
-  const circuitBreaker = createRedisCircuitBreaker(redis, systemClock);
-  const rateLimiter = createRedisRateLimiter(redis);
-  const budgetLedger = createPostgresBudgetLedger(pool, systemClock);
-  const evalTeamProvisioner =
-    evalEnabled && allowedModels.length > 0
-      ? createPostgresEvalTeamProvisioner({
-          pool,
-          clock: systemClock,
-          pepper,
-          allowedModels,
-        })
-      : undefined;
-
-  const app = buildGatewayServer({
-    authenticator: createPostgresKeyAuthenticator(pool, pepper),
+  const app = createGatewayRuntime({
+    pool,
+    redis,
+    pepper,
     adapters,
     traceBuffer,
-    circuitBreaker,
-    rateLimiter,
-    budgetLedger,
-    ...(evalTeamProvisioner ? { evalTeamProvisioner } : {}),
-    clock: systemClock,
     evalEnabled,
+    allowedModels,
     maxBodyBytes,
     requestTimeoutMs,
     firstEventTimeoutMs,
     idleTimeoutMs,
+    clock: systemClock,
   });
 
   const shutdown = async () => {

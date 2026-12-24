@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   formatDuration,
   formatInrFromMicro,
+  providerDisplayName,
   type ChaosExperimentResponse,
   type ChaosScenarioId,
   type RouteDeploymentConfig,
@@ -117,10 +118,16 @@ export function ChaosPlaygroundPanel({
         Test failure against current draft
       </h2>
       <p className={styles.panelSub}>
-        Executes a real baseline request and a fault-injected request through the Veyra
-        gateway against private loopback synthetic upstreams. Uses isolated credentials,
-        breaker state, limits, mock ledger, and trace scope. No save required.
+        Compare your draft with a provider outage. No live traffic or charges.
       </p>
+      <details style={{ marginTop: "8px", fontSize: "13px", color: "var(--veyra-secondary)" }}>
+        <summary style={{ cursor: "pointer", minHeight: "32px" }}>Isolation details</summary>
+        <p style={{ margin: "4px 0 0", lineHeight: "19px" }}>
+          Executes a real baseline request and a fault-injected request through the Veyra
+          gateway against private loopback synthetic upstreams. Uses isolated credentials,
+          breaker state, limits, mock ledger, and trace scope. No save required.
+        </p>
+      </details>
 
       <div className={styles.fieldRow}>
         <label className={styles.label}>
@@ -145,7 +152,7 @@ export function ChaosPlaygroundPanel({
 
       <div className={styles.btnRow}>
         <VeyraButton
-          label={running ? "Running experiment…" : "Run baseline vs fault"}
+          label={running ? "Running comparison…" : "Run comparison"}
           variant="primary"
           isDisabled={running}
           onClick={() => void runExperiment()}
@@ -236,9 +243,40 @@ export function ChaosPlaygroundPanel({
             ) : (
               result.faultInjected.events.map((ev) => (
                 <li key={`${ev.ordinal}-${ev.provider ?? "none"}`} className={styles.eventItem}>
-                  <span className={styles.mono}>
-                    #{ev.ordinal} {ev.provider ?? "gateway"}
-                    {ev.model ? `:${ev.model}` : ""} · {formatDuration(ev.durationMs)}
+                  <span
+                    style={{
+                      display: "inline-block",
+                      marginRight: "8px",
+                      padding: "1px 6px",
+                      fontSize: "11px",
+                      fontWeight: 600,
+                      fontFamily: "var(--veyra-font-mono)",
+                      borderRadius: "3px",
+                      border: ev.synthetic
+                        ? "1px dashed var(--veyra-secondary)"
+                        : ev.kind === "error" || ev.kind === "interrupted"
+                          ? "1px solid var(--veyra-failure)"
+                          : "1px solid var(--veyra-success)",
+                      color: ev.synthetic
+                        ? "var(--veyra-secondary)"
+                        : ev.kind === "error" || ev.kind === "interrupted"
+                          ? "var(--veyra-failure)"
+                          : "var(--veyra-success)",
+                    }}
+                  >
+                    {ev.synthetic
+                      ? "Skipped (injected)"
+                      : ev.kind === "error" || ev.kind === "interrupted"
+                        ? "Observed failure"
+                        : ev.kind === "fallback"
+                          ? "Fallback ok"
+                          : "Completed"}
+                  </span>
+                  <strong>{ev.provider ? providerDisplayName(ev.provider) : "Gateway"}</strong>
+                  {" "}
+                  <span className={styles.mono} style={{ color: "var(--veyra-secondary)" }}>
+                    (#{ev.ordinal}
+                    {ev.model ? ` · ${ev.model}` : ""} · {formatDuration(ev.durationMs)})
                   </span>
                   {" — "}
                   <span>{ev.detail}</span>

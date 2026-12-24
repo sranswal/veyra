@@ -116,18 +116,18 @@ test.describe("Milestone 04C: Routing Studio, Chaos Playground & Privacy Lens", 
     await page.waitForSelector("text=Isolated simulation sandbox");
 
     await page.getByLabel("Failure scenario").selectOption("primary_unavailable");
-    await page.getByRole("button", { name: "Run baseline vs fault" }).click();
+    await page.getByRole("button", { name: "Run comparison" }).click();
     await page.waitForSelector("[data-testid='chaos-result']");
     await expect(page.locator("[data-testid='chaos-result']")).toContainText(/Fallback recovered/i);
     await page.screenshot({ path: `${SCREENSHOT_DIR}/04c-chaos-fallback-1440.png`, fullPage: true });
 
     await page.getByLabel("Failure scenario").selectOption("stream_interrupted_after_content");
-    await page.getByRole("button", { name: "Run baseline vs fault" }).click();
+    await page.getByRole("button", { name: "Run comparison" }).click();
     await page.waitForSelector("text=no backup answer spliced");
     await page.screenshot({ path: `${SCREENSHOT_DIR}/04c-chaos-interrupted-1440.png`, fullPage: true });
 
     await page.getByLabel("Failure scenario").selectOption("all_unavailable");
-    await page.getByRole("button", { name: "Run baseline vs fault" }).click();
+    await page.getByRole("button", { name: "Run comparison" }).click();
     await page.waitForSelector("text=All compatible providers failed");
     await page.screenshot({ path: `${SCREENSHOT_DIR}/04c-chaos-outage-1440.png`, fullPage: true });
 

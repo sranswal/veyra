@@ -22,6 +22,8 @@ export default defineConfig(({ mode }) => {
   );
   const controlPlaneTarget =
     process.env.VEYRA_CONTROL_PLANE_URL ?? "http://127.0.0.1:3002";
+  const refundAgentTarget =
+    process.env.VEYRA_REFUND_AGENT_URL ?? "http://127.0.0.1:3003";
 
   return {
     plugins: [
@@ -57,6 +59,10 @@ export default defineConfig(({ mode }) => {
             proxy: {
               "/api": {
                 target: controlPlaneTarget,
+                changeOrigin: false,
+              },
+              "/sandbox/api": {
+                target: refundAgentTarget,
                 changeOrigin: false,
               },
             },

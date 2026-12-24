@@ -108,6 +108,7 @@ export function PrivacyLensPanel({
   const activityBase = (outcome: string) => {
     const sp = new URLSearchParams({
       team: teamSlug,
+      routeKey,
       from: fromIso,
       to: toIso,
       outcome,

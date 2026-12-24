@@ -103,6 +103,7 @@ export function ActivityPage({
   const cursorParam = searchParams.get("cursor");
   const outcomeParam =
     (searchParams.get("outcome") as ActivityOutcomeFilter | null) ?? "all";
+  const routeKeyParam = searchParams.get("routeKey");
   const returnTo = searchParams.get("returnTo");
 
   const query = useQuery({
@@ -116,6 +117,7 @@ export function ActivityPage({
       toParam ?? "",
       cursorParam ?? "",
       outcomeParam,
+      routeKeyParam ?? "all",
     ],
     queryFn: ({ signal }) =>
       repository.getActivity({
@@ -126,6 +128,7 @@ export function ActivityPage({
         ...(toParam ? { to: toParam } : {}),
         ...(cursorParam ? { cursor: cursorParam } : {}),
         ...(outcomeParam !== "all" ? { outcome: outcomeParam } : {}),
+        ...(routeKeyParam && routeKeyParam !== "all" ? { routeKey: routeKeyParam } : {}),
       }),
     placeholderData: (previousData) => previousData,
     retry: false,
