@@ -6,23 +6,28 @@ Product engineers should be able to trace a failed refund, replay it safely,
 compare a fix across models and promote a prompt without redeploying their app.
 Platform administrators manage keys, routing, privacy and spend across teams.
 
-**Status** · Milestone 01 complete (console foundation). **Milestone 02, 03A,
-03B, 03C, 04A, 04B, and 04C code implemented** (infra Compose, Drizzle migrations
-`0001`–`0007` with checksum-verified transactional runner, provisioning CLI,
-OpenAI/Groq adapters, gateway routing/resilience/chaos, dynamic per-key RPM
-limits, per-attempt budget reservations & open-hold recovery, literal
-Unicode/Hindi blocked-topic enforcement, hardened PII redaction, bounded Ajv
-JSON schema validation with single automatic repair, workspace RBAC/sessions &
-GitHub OAuth behind config, cross-team `GET /api/activity?team=all`,
-ledger-backed `GET /api/overview`, team administration `/teams` &
-`/teams/:slug`, **Routing Studio (`/routes` & `/routes/:team/:route`) with
-single shared planner & immutable versioned revisions, team-scoped
-`X-Tomato-Route` pinning, isolated loopback Chaos Playground (5 scenarios),
-and route-scoped Privacy Lens with real synthetic `redactPayload()` demo**, and
-multi-team/40-team local simulations). Live verification against Docker
-PostgreSQL/Redis, real GitHub OAuth, and real OpenAI/Groq credentials remains
-**blocked / unverified** on this machine because Docker, PostgreSQL, Redis,
-OAuth app credentials, and provider keys are not yet configured.
+**Status** · Milestone 01 complete (console foundation). **Milestones 02–06.1
+implemented** (infra Compose, Drizzle migrations `0001`–`0009` with
+checksum-verified transactional runner, provisioning CLI, OpenAI/Groq adapters,
+gateway routing/resilience/chaos, testable runtime factories
+`createControlPlaneRuntime`, `createGatewayRuntime`, and
+`createRefundAgentRuntime`, named-route resolution & `routeKey` drill-down,
+dynamic per-key RPM limits, per-attempt budget reservations & open-hold
+recovery, literal Unicode/Hindi blocked-topic enforcement, hardened PII
+redaction, bounded Ajv JSON schema validation with single automatic repair,
+workspace RBAC/sessions & GitHub OAuth behind config, team administration
+`/teams`, Routing Studio `/routes`, isolated Chaos Playground, route-scoped
+Privacy Lens, `apps/refund-agent` with explicit one-use confirmation and
+registry prompt pinning, immutable **Prompt Registry** (`/prompts`), typed
+single-pass template preview & line diff, versioned 20-case refund dataset,
+**`services/eval-runner`** with production **BullMQ/Redis queue & executable
+worker (`workerMain.ts`)** plus deterministic memory queue, server-derived
+environment & transactional release-gate enforcement, scoped internal gateway
+headers (`eval_runner`, `prompt_agent`), and **Evaluation Studio**
+(`/evals/:runId`)). Live verification against Docker PostgreSQL/Redis/BullMQ,
+real GitHub OAuth, and real OpenAI/Groq credentials remains **blocked /
+unverified** locally (use `pnpm test:infra` and `pnpm test:infra:06` once
+Docker is available).
 
 ## Design handoff
 
@@ -63,12 +68,23 @@ npx.cmd pnpm@10.12.1 sim:04a
 node scripts/sim-04a.mjs --teams=40
 npx.cmd pnpm@10.12.1 sim:04b
 npx.cmd pnpm@10.12.1 sim:04c
+npx.cmd pnpm@10.12.1 sim:05
+npx.cmd pnpm@10.12.1 sim:06
 
-# One-command 04C end-to-end simulation (gateway :3001 + control-plane :3002, SIMULATION ONLY):
-node scripts/sim-04c.mjs --serve
+# One-command 06 Prompt Registry + Evaluation Studio + Refund Sandbox simulation (SIMULATION ONLY):
+node scripts/sim-06.mjs --serve
 # In a second terminal:
 npx.cmd pnpm@10.12.1 dev:live
-# Open http://127.0.0.1:5173/routes, /routes/support/default, Test failure, or Privacy.
+# Open http://127.0.0.1:5173/prompts or http://127.0.0.1:5173/sandbox
+
+# One-command 05 Tomato Refund Sandbox simulation (gateway :3001 + control-plane :3002 + refund-agent :3003, SIMULATION ONLY):
+node scripts/sim-05.mjs --serve
+# In a second terminal:
+npx.cmd pnpm@10.12.1 dev:live
+# Open http://127.0.0.1:5173/sandbox
+
+# Opt-in real-provider refund-agent smoke test (connects ONLY through Veyra gateway; do not run without keys):
+# VEYRA_REFUND_AGENT_URL=http://127.0.0.1:3003 node tests/smoke/refund-agent-real.mjs --required
 
 # Optional: keep simulated gateway (:3001) + control-plane (:3002) running for live UI inspection
 node scripts/sim-local.mjs --serve

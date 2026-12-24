@@ -359,6 +359,9 @@ export function parseTraceRecord(value: unknown): TraceRecord | null {
   if (isNullableNumber(value.routeVersion)) {
     record.routeVersion = value.routeVersion;
   }
+  if (isNullableString(value.promptDigest)) {
+    record.promptDigest = value.promptDigest;
+  }
   if (isString(value.localeNote)) {
     record.localeNote = value.localeNote;
   }
@@ -654,6 +657,15 @@ export function parseTraceEventV2(value: unknown): TraceEventV2 | null {
   }
   if (isNullableNumber(value.routeVersion)) {
     outEvent.routeVersion = value.routeVersion;
+  }
+  if (isNullableString(value.promptName)) {
+    outEvent.promptName = value.promptName;
+  }
+  if (isNullableNumber(value.promptVersion)) {
+    outEvent.promptVersion = value.promptVersion;
+  }
+  if (isNullableString(value.promptDigest)) {
+    outEvent.promptDigest = value.promptDigest;
   }
   if (isNullableString(value.limitResetAtIso)) {
     outEvent.limitResetAtIso = value.limitResetAtIso;

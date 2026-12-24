@@ -35,6 +35,8 @@ export default tseslint.config(
           "./services/gateway/tsconfig.json",
           "./services/trace-worker/tsconfig.json",
           "./services/control-plane/tsconfig.json",
+          "./services/eval-runner/tsconfig.json",
+          "./apps/refund-agent/tsconfig.json",
           "./apps/admin/tsconfig.json",
           "./tsconfig.eslint.json",
         ],

@@ -1,0 +1,19 @@
+# 06.1 | Make the demonstrated workflow runnable outside sim:06
+
+Read docs/antigravity-06.md and inspect the actual entrypoints, gateway, prompt store, migrations and release handlers. Preserve partial staging. No global installs, Docker requirement, paid calls, deployment or Git index changes. Write regression tests first. Finish these corrections before 07.
+
+## Release integrity
+
+1. The promote handler defaults a client-supplied targetEnvironment to sandbox while the PostgreSQL pointer is scoped by team and prompt. Resolve the authoritative environment server-side for check, promote and rollback. Reject conflicting requests. An omitted field on a production team must still require genuine production evidence. Isolate pointers by environment if teams can span environments. Scope rollback to an approved target in the same environment. Test denial without any pointer change.
+2. Require a nonempty, exact set of persisted cells across two distinct approved deployments, current baseline, candidate and immutable dataset. Recompute completeness and paired outcomes from unique cell identities. No empty matrix, missing model, duplicate, stale baseline, mismatched grader or orphaned cell may pass. Validate model selections against the team catalog. Check real vs simulated provenance server-side. Distinguish a job finishing from a candidate passing.
+3. In createPgPromptEvalStore use one checked-out client and transaction for gate revalidation, revision check, pointer update and audit insertion. Serialize competing releases and dataset changes. Apply equivalent rollback behavior. Verify audit failure leaves the original pointer unchanged. Mirror invariants in the memory adapter.
+4. In the gateway, string validation alone does not authenticate prompt metadata or authorize x-veyra-eval-pin-model. Reserve those controls for scoped internal agent/runner identities. Verify prompt metadata against the team's immutable snapshot. Ordinary API keys cannot set trusted evidence, change accounting class or disable fallback via private headers. Include HTTP tests.
+
+## Runtime completeness
+
+The independent repository-wide ESLint run reported 169 errors, 0 warnings, including forbidden non-null assertions. Capture counts by file and resolve all errors without weakening existing rules or blanket suppressions. Verify the lint process exit code independently from subsequent scripts.
+
+- Wire createPgPromptEvalStore, approved model catalog, durable job dispatch and cancellation into the normal control-plane runtime. If dispatch is unavailable, return an explicit unavailable response or persist a recoverable pending job. Never leave a successful 202 with no execution path.
+- services/eval-runner/src/index.ts currently only re-exports functions. Implement a separate executable worker entrypoint, package-local BullMQ dependency, Redis producer and worker, bounded concurrency, graceful shutdown and restart recovery. Keep importing library code side-effect free. Deduplicate cells, handle cancellation across processes and retain ambiguous billed work for reconciliation. Add an isolated Redis integration suite for later. Test normal startup factories using injected boundaries now.
+- Connect apps/refund-agent/src/index.ts to the authenticated registry resolver. Pin one version per new session. No production fallback to a built-in prompt. Prove promotion, old-session stability and rollback through those same composition paths. Keep memory-only behavior explicit in simulation.
+- Remove unsafe pg row access with typed query results and runtime checks on JSON fields. Run repository-wide lint, typecheck, build, fixture scan, Vitest, all simulations and full Playwright. Include a separate deferred PostgreSQL transaction and BullMQ restart test command. Report actual exits and skips. Do not start caching in this task.

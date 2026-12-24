@@ -12,6 +12,7 @@
     "packages/*/src/**/*.test.ts",
     "packages/*/src/**/*.test.tsx",
     "services/*/src/**/*.test.ts",
+    "apps/refund-agent/src/**/*.test.ts",
     "tests/**/*.ts",
     "tests/**/*.d.ts"
   ]

@@ -110,6 +110,17 @@ async function verifyAlreadyMigratedSignature(
     const hasPubBy = await columnExists(client, "route_snapshots", "published_by_login");
     return hasRouteKey && hasTopicsVer && hasPubBy;
   }
+  if (version === "0008_refund_sandbox.sql") {
+    const hasOrders = await tableExists(client, "public.mock_orders");
+    const hasReceipts = await tableExists(client, "public.mock_refund_receipts");
+    return hasOrders && hasReceipts;
+  }
+  if (version === "0009_prompts_and_evals.sql") {
+    const hasPrompts = await tableExists(client, "public.prompts");
+    const hasRuns = await tableExists(client, "public.eval_runs");
+    const hasPromptCol = await columnExists(client, "trace_requests", "prompt_name");
+    return hasPrompts && hasRuns && hasPromptCol;
+  }
   return false;
 }
 

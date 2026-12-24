@@ -98,6 +98,7 @@ export interface TraceRecord {
   /** Null when prompt versioning metadata is unavailable (never default to a fake version). */
   promptName: string | null;
   promptVersion: string | null;
+  promptDigest?: string | null;
   timestampIst: string;
   timeOnlyIst: string;
   isoTimestamp: string;
@@ -283,6 +284,9 @@ export interface TraceEventV2 {
   route: string;
   routeKey?: string | null;
   routeVersion?: number | null;
+  promptName?: string | null;
+  promptVersion?: number | null;
+  promptDigest?: string | null;
   environment: "local" | "sandbox" | "staging" | "production";
   requestedModel: string;
   routingPolicy: string;

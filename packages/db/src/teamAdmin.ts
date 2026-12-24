@@ -500,7 +500,9 @@ export function createMemoryTeamAdminStore(options: {
           operatingLimitExplicit: input.tokenBudget !== undefined,
         });
       } catch (err) {
-        return Promise.reject(err);
+        return Promise.reject(
+          err instanceof Error ? err : new Error(String(err)),
+        );
       }
       const id = `team_${randomUUID()}`;
       const team: MemoryManagedTeam = {
@@ -547,7 +549,7 @@ export function createMemoryTeamAdminStore(options: {
       if (options.onTeamOwnerAssigned) {
         return Promise.resolve(options.onTeamOwnerAssigned(record, input.ownerUserId))
           .then(() => record)
-          .catch((err) => {
+          .catch((err: unknown) => {
             teams.delete(id);
             const idx = audit.indexOf(auditEntry);
             if (idx >= 0) audit.splice(idx, 1);

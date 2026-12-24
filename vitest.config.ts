@@ -13,6 +13,7 @@ export default defineConfig({
       "packages/*/src/**/*.test.{ts,tsx}",
       "services/*/src/**/*.test.{ts,tsx}",
       "apps/admin/src/**/*.test.{ts,tsx}",
+      "apps/refund-agent/src/**/*.test.{ts,tsx}",
       "tests/smoke/*.test.ts",
     ],
     css: {

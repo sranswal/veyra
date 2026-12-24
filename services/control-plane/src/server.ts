@@ -5,7 +5,10 @@ import {
   type ActivityOutcomeFilter,
   type ChaosExperimentResponse,
   type ChaosScenarioId,
+  type EvalDatasetCase,
+  type EvalModelTarget,
   type ProviderId,
+  type PromptVariableDef,
   type RedactionDemoResponse,
   type RedactionDemoSample,
   type RouteCandidateEvidenceInput,
@@ -19,12 +22,13 @@ import {
 } from "@veyra/contracts";
 import type {
   OverviewStore,
+  PromptEvalStore,
   RoutingStudioStore,
   TeamAdminStore,
   TeamRecord,
   TraceStore,
 } from "@veyra/db";
-import { TeamAdminError } from "@veyra/db";
+import { PromptEvalError, TeamAdminError } from "@veyra/db";
 import {
   deriveCapabilities,
   extractSessionToken,
@@ -65,6 +69,13 @@ export interface ControlPlaneDeps {
   overviewStore?: OverviewStore;
   teamAdminStore?: TeamAdminStore;
   routingStudioStore?: RoutingStudioStore;
+  promptEvalStore?: PromptEvalStore;
+  /** Optional hook invoked when a new evaluation run is queued (wires BullMQ or local queue). */
+  onEnqueueEvalRun?: (payload: { runId: string; teamId: string }) => Promise<void>;
+  /** Optional cooperative cancel hook for queued/running evaluations. */
+  onCancelEvalRun?: (runId: string) => Promise<void>;
+  /** Explicit configured model deployments available for Evaluation Studio comparisons. */
+  evalModels?: readonly EvalModelTarget[];
   /** Optional provider catalog with real pricing/TTFT/quality metadata (never fabricated). */
   getRouteCatalog?: () => Promise<RouteCandidateEvidenceInput[]>;
   configuredProviders?: readonly ProviderId[];
@@ -607,6 +618,7 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
       outcome?: string;
       provider?: string;
       providerMode?: string;
+      routeKey?: string;
       sort?: string;
     };
   }>("/api/activity", async (request, reply) => {
@@ -647,6 +659,7 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
       outcome?: ActivityOutcomeFilter;
       provider?: ProviderId | "all";
       providerMode?: "final" | "attempted";
+      routeKey?: string;
       sort?: "time_desc" | "duration_desc" | "cost_desc";
     } = { limit };
 
@@ -675,6 +688,12 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
     }
     if (request.query.providerMode === "attempted" || request.query.providerMode === "final") {
       options.providerMode = request.query.providerMode;
+    }
+    if (request.query.routeKey && request.query.routeKey.trim() && request.query.routeKey !== "all") {
+      const rk = request.query.routeKey.trim().toLowerCase();
+      if (rk === "unknown" || /^[a-z0-9][a-z0-9_-]{0,47}$/.test(rk)) {
+        options.routeKey = rk;
+      }
     }
     if (
       request.query.sort === "time_desc" ||
@@ -1272,20 +1291,22 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
       estimatedCompletionTokens: Math.min(Math.max(Math.round(request.body.profile?.estimatedCompletionTokens ?? 150), 1), 8192),
     };
 
-    const hydrate = (depsList: readonly RouteDeploymentConfig[]): RouteCandidateEvidenceInput[] =>
-      depsList
-        .filter((d) => catalogByKey.has(`${d.provider}:${d.model}`))
-        .map((d, idx) => {
-          const meta = catalogByKey.get(`${d.provider}:${d.model}`)!;
-          return {
-            ...meta,
-            provider: d.provider,
-            model: d.model,
-            enabled: d.enabled !== false,
-            priority: idx,
-            capabilities: d.capabilities ?? meta.capabilities ?? { tools: true, stream: true },
-          };
+    const hydrate = (depsList: readonly RouteDeploymentConfig[]): RouteCandidateEvidenceInput[] => {
+      const out: RouteCandidateEvidenceInput[] = [];
+      depsList.forEach((d, idx) => {
+        const meta = catalogByKey.get(`${d.provider}:${d.model}`);
+        if (!meta) return;
+        out.push({
+          ...meta,
+          provider: d.provider,
+          model: d.model,
+          enabled: d.enabled !== false,
+          priority: idx,
+          capabilities: d.capabilities ?? meta.capabilities ?? { tools: true, stream: true },
         });
+      });
+      return out;
+    };
 
     const nowMs = Date.now();
     const activePlan = planRouteWithEvidence({
@@ -1841,6 +1862,374 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
           code: "trace_not_found",
         },
       });
+    },
+  );
+
+  // --- Milestone 06: Prompt Registry, Evaluation Datasets, Runs, Release Gate, Promote & Rollback ---
+
+  const resolvePromptTeam = async (session: WorkspaceSession, slug: string) => {
+    const authorized = await resolveAuthorizedTeams(session);
+    const match = authorized.find((t) => t.slug === slug);
+    if (!match) return null;
+    const isOperator = session.role === "platform_operator";
+    const membership = session.teams.find((m) => m.slug === slug);
+    const canManage = isOperator || membership?.role === "team_owner";
+    const canRead =
+      isOperator || membership?.role === "team_owner" || membership?.role === "team_engineer";
+    return { team: match, canManage, canRead };
+  };
+
+  const handlePromptErr = (err: unknown, reply: { code: (s: number) => { send: (b: unknown) => unknown } }) => {
+    if (err instanceof PromptEvalError) {
+      return reply.code(err.statusCode).send({
+        error: { message: err.message, code: err.code },
+        ...(err.gate ? { gate: err.gate } : {}),
+      });
+    }
+    return reply.code(500).send({
+      error: { message: "Prompt registry operation failed.", code: "prompt_store_error" },
+    });
+  };
+
+  app.get("/api/prompts", async (request, reply) => {
+    const session = await resolveWorkspaceSession(request);
+    if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+    if (!deps.promptEvalStore) {
+      return reply.code(503).send({ error: { message: "Prompt registry is not configured.", code: "prompt_registry_unavailable" } });
+    }
+    const authorized = await resolveAuthorizedTeams(session);
+    const isOperator = session.role === "platform_operator";
+    const prompts = [];
+    for (const t of authorized) {
+      const m = session.teams.find((x) => x.slug === t.slug);
+      if (!isOperator && m?.role !== "team_owner" && m?.role !== "team_engineer") continue;
+      const list = await deps.promptEvalStore.listPrompts(t.id);
+      prompts.push(...list);
+    }
+    return reply.code(200).send({
+      prompts,
+      evalModels: deps.evalModels ?? [],
+      isSimulated: Boolean(deps.isSimulated),
+    });
+  });
+
+  app.get<{ Params: { slug: string; name: string } }>(
+    "/api/teams/:slug/prompts/:name",
+    async (request, reply) => {
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved || !resolved.canRead) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      const detail = await deps.promptEvalStore.getPromptDetail(resolved.team.id, request.params.name);
+      if (!detail) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      return reply.code(200).send({
+        ...detail,
+        canManage: resolved.canManage,
+        evalModels: deps.evalModels ?? [],
+        isSimulated: Boolean(deps.isSimulated),
+      });
+    },
+  );
+
+  app.put<{
+    Params: { slug: string; name: string };
+    Body: { body?: string; variables?: PromptVariableDef[]; changeNote?: string; expectedRevision?: number };
+  }>(
+    "/api/teams/:slug/prompts/:name/draft",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      try {
+        const prompt = await deps.promptEvalStore.saveDraft({
+          teamId: resolved.team.id,
+          promptName: request.params.name,
+          body: request.body.body ?? "",
+          variables: Array.isArray(request.body.variables) ? request.body.variables : [],
+          changeNote: request.body.changeNote ?? "",
+          expectedRevision: request.body.expectedRevision ?? 0,
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        return await reply.code(200).send({ prompt });
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
+    },
+  );
+
+  app.post<{
+    Params: { slug: string; name: string };
+    Body: { label?: string; body?: string; variables?: PromptVariableDef[]; changeNote?: string; expectedRevision?: number };
+  }>(
+    "/api/teams/:slug/prompts/:name/publish",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      try {
+        const out = await deps.promptEvalStore.publishVersion({
+          teamId: resolved.team.id,
+          promptName: request.params.name,
+          ...(request.body.label ? { label: request.body.label } : {}),
+          ...(request.body.body !== undefined ? { body: request.body.body } : {}),
+          ...(request.body.variables ? { variables: request.body.variables } : {}),
+          changeNote: request.body.changeNote ?? "",
+          expectedRevision: request.body.expectedRevision ?? 0,
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        return await reply.code(201).send(out);
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
+    },
+  );
+
+  app.get<{ Params: { slug: string; datasetSlug: string } }>(
+    "/api/teams/:slug/eval-datasets/:datasetSlug",
+    async (request, reply) => {
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved || !resolved.canRead) return reply.code(404).send({ error: { message: "Dataset not found.", code: "not_found" } });
+      const detail = await deps.promptEvalStore.getDatasetDetail(resolved.team.id, request.params.datasetSlug);
+      if (!detail) return reply.code(404).send({ error: { message: "Dataset not found.", code: "not_found" } });
+      return reply.code(200).send({ ...detail, canManage: resolved.canManage });
+    },
+  );
+
+  app.post<{
+    Params: { slug: string; datasetSlug: string };
+    Body: {
+      title?: string;
+      customerMessage?: string;
+      orderId?: string | null;
+      expectedOutcome?: EvalDatasetCase["expectedOutcome"];
+      expectedRawDecision?: EvalDatasetCase["expectedRawDecision"];
+      critical?: boolean;
+      requiredTools?: string[];
+      prohibitedTools?: string[];
+      frozenOrderState?: EvalDatasetCase["frozenOrder"];
+    };
+  }>(
+    "/api/teams/:slug/eval-datasets/:datasetSlug/cases",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Dataset not found.", code: "not_found" } });
+      const b = request.body;
+      const evalCase: EvalDatasetCase = {
+        caseKey: `saved_${Date.now().toString(36)}`,
+        title: (b.title ?? "Saved regression case").slice(0, 140),
+        category: "saved_regression",
+        customerMessage: (b.customerMessage ?? "Synthetic refund check").slice(0, 600),
+        orderId: b.orderId ?? null,
+        frozenOrder: b.frozenOrderState ?? null,
+        expectedOutcome: b.expectedOutcome ?? "clarification_needed",
+        expectedRawDecision: b.expectedRawDecision ?? "clarify_no_write",
+        requiredTools: Array.isArray(b.requiredTools) ? b.requiredTools : [],
+        prohibitedTools: Array.isArray(b.prohibitedTools) ? b.prohibitedTools : [],
+        critical: Boolean(b.critical),
+      };
+      try {
+        const out = await deps.promptEvalStore.addDatasetCase({
+          teamId: resolved.team.id,
+          datasetSlug: request.params.datasetSlug,
+          evalCase,
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        return await reply.code(201).send(out);
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
+    },
+  );
+
+  app.post<{
+    Params: { slug: string; name: string };
+    Body: {
+      datasetSlug?: string;
+      baselineVersion?: number;
+      candidateVersion?: number;
+      models?: EvalModelTarget[];
+    };
+  }>(
+    "/api/teams/:slug/prompts/:name/eval-runs",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Team not found.", code: "not_found" } });
+      // Never return 202 with no execution path!
+      if (!deps.onEnqueueEvalRun) {
+        return reply.code(503).send({
+          error: {
+            message: "Evaluation runner dispatch is not configured on this control plane.",
+            code: "eval_dispatch_unavailable",
+          },
+        });
+      }
+      const models =
+        Array.isArray(request.body.models) && request.body.models.length > 0
+          ? request.body.models
+          : deps.evalModels ?? [];
+      try {
+        const run = await deps.promptEvalStore.createEvalRun({
+          teamId: resolved.team.id,
+          teamSlug: resolved.team.slug,
+          promptName: request.params.name,
+          datasetSlug: request.body.datasetSlug ?? "refund-regression",
+          baselineVersion: request.body.baselineVersion ?? 1,
+          candidateVersion: request.body.candidateVersion ?? 2,
+          models,
+          isSimulated: Boolean(deps.isSimulated),
+          environment:
+            resolved.team.environment === "production" ||
+            resolved.team.environment === "staging" ||
+            resolved.team.environment === "sandbox"
+              ? resolved.team.environment
+              : "local",
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        await deps.onEnqueueEvalRun({ runId: run.id, teamId: run.teamId });
+        return await reply.code(202).send({ run });
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
+    },
+  );
+
+  app.get<{ Params: { runId: string } }>(
+    "/api/eval-runs/:runId",
+    async (request, reply) => {
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const authorized = await resolveAuthorizedTeams(session);
+      const isOperator = session.role === "platform_operator";
+      for (const t of authorized) {
+        const detail = await deps.promptEvalStore.getEvalRunDetail(t.id, request.params.runId);
+        if (detail) {
+          const m = session.teams.find((x) => x.slug === t.slug);
+          const canManage = isOperator || m?.role === "team_owner";
+          const promptDetail = await deps.promptEvalStore.getPromptDetail(t.id, detail.run.promptName);
+          const gate = await deps.promptEvalStore.checkPromotionGate({
+            teamId: t.id,
+            promptName: detail.run.promptName,
+            targetVersion: detail.run.candidateVersion,
+            evalRunId: detail.run.id,
+            ...(deps.evalModels && deps.evalModels.length > 0
+              ? { approvedModels: deps.evalModels }
+              : {}),
+            actorCanManage: canManage,
+          });
+          return reply.code(200).send({
+            ...detail,
+            prompt: promptDetail?.prompt ?? null,
+            gate,
+            canManage,
+          });
+        }
+      }
+      return reply.code(404).send({ error: { message: "Evaluation run not found.", code: "not_found" } });
+    },
+  );
+
+  app.post<{ Params: { runId: string } }>(
+    "/api/eval-runs/:runId/cancel",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const run = await deps.promptEvalStore.getEvalRunById(request.params.runId);
+      if (!run) return reply.code(404).send({ error: { message: "Evaluation run not found.", code: "not_found" } });
+      const resolved = await resolvePromptTeam(session, run.teamSlug);
+      if (!resolved?.canManage) return reply.code(403).send({ error: { message: "Permission denied.", code: "forbidden" } });
+      if (deps.onCancelEvalRun) await deps.onCancelEvalRun(run.id);
+      const updated = await deps.promptEvalStore.setEvalRunStatus(run.id, "cancelled", "Cancelled by operator.");
+      return reply.code(200).send({ run: updated });
+    },
+  );
+
+  app.post<{
+    Params: { slug: string; name: string };
+    Body: {
+      targetVersion?: number;
+      evalRunId?: string;
+      targetEnvironment?: "local" | "sandbox" | "staging" | "production";
+      expectedRevision?: number;
+      note?: string;
+    };
+  }>(
+    "/api/teams/:slug/prompts/:name/promote",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      try {
+        const out = await deps.promptEvalStore.promoteVersion({
+          teamId: resolved.team.id,
+          promptName: request.params.name,
+          targetVersion: request.body.targetVersion ?? 0,
+          evalRunId: request.body.evalRunId ?? "",
+          ...(request.body.targetEnvironment !== undefined
+            ? { targetEnvironment: request.body.targetEnvironment }
+            : {}),
+          ...(deps.evalModels && deps.evalModels.length > 0
+            ? { approvedModels: deps.evalModels }
+            : {}),
+          expectedRevision: request.body.expectedRevision ?? 0,
+          note: request.body.note ?? "",
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        return await reply.code(200).send(out);
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
+    },
+  );
+
+  app.post<{
+    Params: { slug: string; name: string };
+    Body: { targetVersion?: number; expectedRevision?: number; note?: string };
+  }>(
+    "/api/teams/:slug/prompts/:name/rollback",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.promptEvalStore) return reply.code(503).send({ error: { message: "Prompt registry unavailable.", code: "prompt_registry_unavailable" } });
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved) return reply.code(404).send({ error: { message: "Prompt not found.", code: "not_found" } });
+      try {
+        const prompt = await deps.promptEvalStore.rollbackVersion({
+          teamId: resolved.team.id,
+          promptName: request.params.name,
+          ...(request.body.targetVersion !== undefined ? { targetVersion: request.body.targetVersion } : {}),
+          expectedRevision: request.body.expectedRevision ?? 0,
+          note: request.body.note ?? "",
+          actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
+        });
+        return await reply.code(200).send({ prompt });
+      } catch (err) {
+        return handlePromptErr(err, reply);
+      }
     },
   );
 

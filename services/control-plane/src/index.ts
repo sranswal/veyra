@@ -1,18 +1,9 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
-import {
-  createPostgresOverviewStore,
-  createPostgresTeamAdminStore,
-  createPostgresTraceStore,
-  loadRootEnv,
-  type TeamRecord,
-} from "@veyra/db";
-import { createPostgresSessionStore } from "./auth.js";
-import {
-  buildControlPlaneServer,
-  createLoopbackDevSessionResolver,
-} from "./server.js";
+import type { ProviderId } from "@veyra/contracts";
+import { loadRootEnv } from "@veyra/db";
+import { createControlPlaneRuntime } from "./runtime.js";
 
 async function main() {
   loadRootEnv({
@@ -24,6 +15,9 @@ async function main() {
       "CONTROL_PLANE_DEV_AUTH_ENABLED",
       "CONTROL_PLANE_DEV_TEAM_SLUG",
       "VEYRA_KEY_PEPPER",
+      "OPENAI_MODEL",
+      "GROQ_MODEL",
+      "CONFIGURED_PROVIDERS",
       "GITHUB_CLIENT_ID",
       "GITHUB_CLIENT_SECRET",
       "GITHUB_OAUTH_REDIRECT_URI",
@@ -38,33 +32,17 @@ async function main() {
   const devTeamSlug = process.env.CONTROL_PLANE_DEV_TEAM_SLUG ?? "support";
   const isProduction = process.env.NODE_ENV === "production";
 
-  const pool = new Pool({ connectionString: databaseUrl });
-  const store = createPostgresTraceStore(pool);
-  const overviewStore = createPostgresOverviewStore(pool);
-  const pepper = process.env.VEYRA_KEY_PEPPER;
-  const teamAdminStore =
-    pepper && pepper.length >= 16
-      ? createPostgresTeamAdminStore(pool, pepper)
-      : undefined;
-  const sessionStore = createPostgresSessionStore({
-    pool,
-    environment: isProduction ? "Production" : "Local",
-  });
-
-  const lookupTeamBySlug = async (slug: string): Promise<TeamRecord | null> => {
-    const res = await pool.query<TeamRecord>(
-      `SELECT id, slug, name, environment FROM teams WHERE slug = $1 LIMIT 1`,
-      [slug],
-    );
-    return res.rows[0] ?? null;
-  };
-
-  const listAllTeams = async (): Promise<TeamRecord[]> => {
-    const res = await pool.query<TeamRecord>(
-      `SELECT id, slug, name, environment FROM teams ORDER BY name ASC`,
-    );
-    return res.rows;
-  };
+  // Infer configured provider IDs ONLY (never send provider API keys to control-plane!).
+  const configuredProviders: ProviderId[] = [];
+  if (process.env.CONFIGURED_PROVIDERS) {
+    for (const raw of process.env.CONFIGURED_PROVIDERS.split(",")) {
+      const p = raw.trim().toLowerCase();
+      if (p === "openai" || p === "groq") configuredProviders.push(p);
+    }
+  } else {
+    if (process.env.OPENAI_MODEL) configuredProviders.push("openai");
+    if (process.env.GROQ_MODEL) configuredProviders.push("groq");
+  }
 
   const githubOAuth =
     process.env.GITHUB_CLIENT_ID &&
@@ -77,25 +55,15 @@ async function main() {
         }
       : undefined;
 
-  const sessionResolver = createLoopbackDevSessionResolver({
-    enabled: devAuthEnabled,
+  const pool = new Pool({ connectionString: databaseUrl });
+  const app = createControlPlaneRuntime({
+    pool,
     isProduction,
-    lookupTeamBySlug,
-    defaultSlug: devTeamSlug,
-  });
-
-  const app = buildControlPlaneServer({
-    store,
-    overviewStore,
-    ...(teamAdminStore ? { teamAdminStore } : {}),
-    sessionStore,
-    sessionResolver,
-    listAllTeams,
-    lookupTeamBySlug,
-    ...(githubOAuth ? { githubOAuth } : {}),
-    isProduction,
-    environmentLabel: isProduction ? "Production" : "Local",
-    isSimulated: false,
+    devAuthEnabled,
+    devTeamSlug,
+    keyPepper: process.env.VEYRA_KEY_PEPPER,
+    configuredProviders,
+    githubOAuth,
   });
 
   const shutdown = async () => {
@@ -107,7 +75,7 @@ async function main() {
 
   await app.listen({ host, port });
   console.log(
-    `Veyra control-plane listening on http://${host}:${port} (devAuth=${devAuthEnabled && !isProduction ? `loopback:${devTeamSlug}` : "disabled"}, githubOAuth=${Boolean(githubOAuth)})`,
+    `Veyra control-plane listening on http://${host}:${port} (devAuth=${devAuthEnabled && !isProduction ? `loopback:${devTeamSlug}` : "disabled"}, githubOAuth=${Boolean(githubOAuth)}, providers=${configuredProviders.join(",") || "none"})`,
   );
 }
 

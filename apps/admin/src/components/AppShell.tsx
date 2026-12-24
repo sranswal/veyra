@@ -45,6 +45,10 @@ export function AppShell({
     location.pathname.startsWith("/requests/");
   const isRoutes = location.pathname.startsWith("/routes");
   const isTeams = location.pathname.startsWith("/teams");
+  const isPrompts =
+    location.pathname.startsWith("/prompts") ||
+    location.pathname.startsWith("/evals");
+  const isSandbox = location.pathname.startsWith("/sandbox");
 
   return (
     <div className={styles.shell}>
@@ -188,6 +192,22 @@ export function AppShell({
                   Teams
                 </Link>
               ) : null}
+              {session?.capabilities.canViewPrivateTraces ? (
+                <Link
+                  to="/prompts"
+                  className={`${styles.tabLink} ${isPrompts ? styles.tabActive : ""}`}
+                  aria-current={isPrompts ? "page" : undefined}
+                >
+                  Prompts
+                </Link>
+              ) : null}
+              <Link
+                to="/sandbox"
+                className={`${styles.tabLink} ${isSandbox ? styles.tabActive : ""}`}
+                aria-current={isSandbox ? "page" : undefined}
+              >
+                Sandbox
+              </Link>
             </div>
             {updatedLabel ? (
               <span className={styles.updatedMeta}>{updatedLabel}</span>

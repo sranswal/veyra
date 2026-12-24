@@ -291,9 +291,9 @@ describe("04B cross-team activity, team admin RBAC, CSRF, pending subset math & 
       listAllTeams: () => teamAdminStore.listAllTeamRecords(),
       simulationAuthEnabled: true,
       simulationPersonas: [
-        { id: "op", label: "Op", description: "Op", user: users[0]! },
-        { id: "maya", label: "Maya", description: "Maya", user: users[1]! },
-        { id: "eng", label: "Eng", description: "Eng", user: users[2]! },
+        ...(users[0] ? [{ id: "op", label: "Op", description: "Op", user: users[0] }] : []),
+        ...(users[1] ? [{ id: "maya", label: "Maya", description: "Maya", user: users[1] }] : []),
+        ...(users[2] ? [{ id: "eng", label: "Eng", description: "Eng", user: users[2] }] : []),
       ],
     });
 

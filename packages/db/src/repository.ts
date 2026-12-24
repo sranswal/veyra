@@ -43,6 +43,8 @@ export interface AuthenticatedKeyRecord {
   budgetMicroInr?: number | null;
   blockedTopics?: readonly string[];
   expiresAtIso?: string | null;
+  /** Internal trusted scopes (ordinary app keys leave empty/undefined). */
+  keyScopes?: readonly ("eval_runner" | "prompt_agent")[];
 }
 
 export interface TraceReadOptions {
@@ -53,6 +55,8 @@ export interface TraceReadOptions {
   outcome?: ActivityOutcomeFilter;
   provider?: ProviderId | "all";
   providerMode?: "final" | "attempted";
+  /** Optional named route filter ("all", "unknown" for legacy null route_key, or exact key). */
+  routeKey?: string;
   sort?: "time_desc" | "duration_desc" | "cost_desc";
 }
 
@@ -227,8 +231,12 @@ export function traceEventToRecord(
     route: event.route,
     title,
     shortLabel,
-    promptName: null,
-    promptVersion: null,
+    promptName: event.promptName ?? null,
+    promptVersion:
+      event.promptVersion !== undefined && event.promptVersion !== null
+        ? `v${event.promptVersion}`
+        : null,
+    promptDigest: event.promptDigest ?? null,
     timestampIst,
     timeOnlyIst,
     isoTimestamp: event.startedAtIso,
@@ -349,6 +357,14 @@ export function createMemoryTraceStore(): TraceStore {
           ) {
             return false;
           }
+          if (options?.routeKey && options.routeKey !== "all") {
+            const evRoute = ev.routeKey ?? null;
+            if (options.routeKey === "unknown") {
+              if (evRoute !== null) return false;
+            } else if (evRoute !== options.routeKey) {
+              return false;
+            }
+          }
           return true;
         })
         .sort((a, b) => {
@@ -426,6 +442,14 @@ export function createMemoryTraceStore(): TraceStore {
             !matchesProviderFilter(ev, options.provider, options.providerMode ?? "final")
           ) {
             continue;
+          }
+          if (options?.routeKey && options.routeKey !== "all") {
+            const evRoute = ev.routeKey ?? null;
+            if (options.routeKey === "unknown") {
+              if (evRoute !== null) continue;
+            } else if (evRoute !== options.routeKey) {
+              continue;
+            }
           }
           combined.push(ev);
         }
@@ -506,6 +530,9 @@ interface TraceRequestRow {
   route: string;
   route_key?: string | null;
   route_version?: number | null;
+  prompt_name?: string | null;
+  prompt_version?: number | null;
+  prompt_digest?: string | null;
   environment: string;
   requested_model: string;
   routing_policy: string;
@@ -572,6 +599,9 @@ function rowToTraceRecord(
     route: row.route,
     ...(row.route_key !== undefined ? { routeKey: row.route_key } : {}),
     ...(row.route_version !== undefined ? { routeVersion: row.route_version } : {}),
+    ...(row.prompt_name !== undefined ? { promptName: row.prompt_name } : {}),
+    ...(row.prompt_version !== undefined ? { promptVersion: row.prompt_version } : {}),
+    ...(row.prompt_digest !== undefined ? { promptDigest: row.prompt_digest } : {}),
     environment: row.environment as TraceEventV2["environment"],
     requestedModel: row.requested_model,
     routingPolicy: row.routing_policy,
@@ -649,7 +679,8 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             cost_status, limit_reset_at,
             policy_decision, policy_code, schema_validation_status,
             repair_attempted, repair_cost_micro_inr, repair_duration_ms, final_validation_status,
-            route_key, route_version
+            route_key, route_version,
+            prompt_name, prompt_version, prompt_digest
           ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
@@ -659,7 +690,8 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             $26, $27,
             $28, $29, $30,
             $31, $32, $33, $34,
-            $35, $36
+            $35, $36,
+            $37, $38, $39
           )
           ON CONFLICT (event_id) DO NOTHING
           RETURNING request_id`,
@@ -700,6 +732,9 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             event.finalValidationStatus ?? null,
             event.routeKey ?? null,
             event.routeVersion ?? null,
+            event.promptName ?? null,
+            event.promptVersion ?? null,
+            event.promptDigest ?? null,
           ],
         );
 
@@ -780,6 +815,11 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
                  AND ta.provider = $6
              ))
            )
+           AND (
+             $8::text = 'all'
+             OR ($8 = 'unknown' AND route_key IS NULL)
+             OR route_key = $8
+           )
          ORDER BY ${orderBy}
          LIMIT $4`,
         [
@@ -790,6 +830,7 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
           outcome,
           provider,
           providerMode,
+          options?.routeKey ?? "all",
         ],
       );
 
@@ -904,8 +945,13 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
                  AND ta.request_id = trace_requests.request_id
                  AND ta.provider = $5
              ))
+           )
+           AND (
+             $7::text = 'all'
+             OR ($7 = 'unknown' AND route_key IS NULL)
+             OR route_key = $7
            )`,
-        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode],
+        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode, options?.routeKey ?? "all"],
       );
       const totalCount = Number(countRes.rows[0]?.total ?? 0);
 
@@ -933,9 +979,14 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
                  AND ta.provider = $5
              ))
            )
+           AND (
+             $9::text = 'all'
+             OR ($9 = 'unknown' AND route_key IS NULL)
+             OR route_key = $9
+           )
          ORDER BY ${orderBy}
          LIMIT $7 OFFSET $8`,
-        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode, limit + 1, offset],
+        [teamIds, options?.sinceIso ?? null, options?.untilIso ?? null, outcome, provider, providerMode, limit + 1, offset, options?.routeKey ?? "all"],
       );
 
       const isTruncated = res.rows.length > limit;

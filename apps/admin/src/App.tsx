@@ -9,9 +9,13 @@ import {
   type SimulationPersonaOption,
 } from "./data/repository.js";
 import { ActivityPage } from "./pages/ActivityPage.js";
+import { EvalStudioPage } from "./pages/EvalStudioPage.js";
 import { OverviewPage } from "./pages/OverviewPage.js";
+import { PromptDetailPage } from "./pages/PromptDetailPage.js";
+import { PromptsPage } from "./pages/PromptsPage.js";
 import { RoutesIndexPage } from "./pages/RoutesIndexPage.js";
 import { RouteStudioPage } from "./pages/RouteStudioPage.js";
+import { SandboxPage } from "./pages/SandboxPage.js";
 import { TeamDetailPage } from "./pages/TeamDetailPage.js";
 import { TeamsPage } from "./pages/TeamsPage.js";
 import { TracePage } from "./pages/TracePage.js";
@@ -154,6 +158,50 @@ export function App({ repository }: AppProps) {
               element={
                 <RouteStudioPage
                   repository={activeRepo}
+                  session={session}
+                  personas={personas}
+                  onPersonaSelect={handlePersonaSelect}
+                  onLogout={handleLogout}
+                />
+              }
+            />
+            <Route
+              path="/prompts"
+              element={
+                <PromptsPage
+                  session={session}
+                  personas={personas}
+                  onPersonaSelect={handlePersonaSelect}
+                  onLogout={handleLogout}
+                />
+              }
+            />
+            <Route
+              path="/prompts/:team/:name"
+              element={
+                <PromptDetailPage
+                  session={session}
+                  personas={personas}
+                  onPersonaSelect={handlePersonaSelect}
+                  onLogout={handleLogout}
+                />
+              }
+            />
+            <Route
+              path="/evals/:runId"
+              element={
+                <EvalStudioPage
+                  session={session}
+                  personas={personas}
+                  onPersonaSelect={handlePersonaSelect}
+                  onLogout={handleLogout}
+                />
+              }
+            />
+            <Route
+              path="/sandbox"
+              element={
+                <SandboxPage
                   session={session}
                   personas={personas}
                   onPersonaSelect={handlePersonaSelect}

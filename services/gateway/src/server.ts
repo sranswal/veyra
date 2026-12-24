@@ -101,6 +101,15 @@ export interface GatewayDeps {
     >
   >;
   /**
+   * Optional verifier checking trusted prompt metadata headers against the team's
+   * immutable prompt snapshot (required in production for prompt_agent/eval_runner keys).
+   */
+  resolvePromptSnapshot?: (
+    teamId: string,
+    promptName: string,
+    version: number,
+  ) => Promise<{ contentDigest: string } | null>;
+  /**
    * Optional dynamic route snapshot loader keyed strictly by (authenticated teamId, routeKey).
    * Enables zero-restart policy publishing and per-request revision pinning across retries/repair.
    */
@@ -455,9 +464,10 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     const routeHeaderStr = Array.isArray(rawRouteHeader)
       ? rawRouteHeader[0]
       : rawRouteHeader;
-    const explicitRouteRequested = Boolean(routeHeaderStr && routeHeaderStr.trim().length > 0);
+    const routeHeaderTrimmed = routeHeaderStr?.trim() ?? "";
+    const explicitRouteRequested = routeHeaderTrimmed.length > 0;
     const requestedRouteKey = explicitRouteRequested
-      ? routeHeaderStr!.trim().toLowerCase()
+      ? routeHeaderTrimmed.toLowerCase()
       : "default";
     if (explicitRouteRequested && !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(requestedRouteKey)) {
       return sendError(
@@ -471,10 +481,32 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     }
 
     // Fetch and PIN one immutable route snapshot for this entire request (including retries/repair).
-    const pinnedSnapshot = deps.routeSnapshotProvider
-      ? await deps.routeSnapshotProvider(identity.teamId, requestedRouteKey)
-      : null;
-    if (explicitRouteRequested && deps.routeSnapshotProvider && !pinnedSnapshot) {
+    if (explicitRouteRequested && !deps.routeSnapshotProvider) {
+      return sendError(
+        reply,
+        503,
+        requestId,
+        "route_resolution_unavailable",
+        "server_error",
+        "Named route resolution is not configured on this gateway.",
+      );
+    }
+    let pinnedSnapshot: Awaited<ReturnType<NonNullable<GatewayDeps["routeSnapshotProvider"]>>> = null;
+    if (deps.routeSnapshotProvider) {
+      try {
+        pinnedSnapshot = await deps.routeSnapshotProvider(identity.teamId, requestedRouteKey);
+      } catch {
+        return sendError(
+          reply,
+          503,
+          requestId,
+          "route_resolution_unavailable",
+          "server_error",
+          "Route snapshot storage is unavailable; request rejected safely.",
+        );
+      }
+    }
+    if (explicitRouteRequested && !pinnedSnapshot) {
       // Return 404 without disclosing whether the route exists on any other team.
       return sendError(
         reply,
@@ -492,6 +524,97 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     if (pinnedRouteVersion !== null) {
       reply.header("x-veyra-route-key", pinnedRouteKey);
       reply.header("x-veyra-route-version", String(pinnedRouteVersion));
+    }
+
+    // Trusted internal headers: restricted strictly to scoped internal identities.
+    const rawEvalPin = request.headers["x-veyra-eval-pin-model"];
+    const evalPinHeader = Array.isArray(rawEvalPin) ? rawEvalPin[0] : rawEvalPin;
+    const requestedEvalPin = evalPinHeader !== undefined && evalPinHeader.trim() !== "";
+    const evalPinModel = evalPinHeader === "true";
+
+    const rawPromptName = request.headers["x-veyra-prompt-name"];
+    const promptNameHeader = Array.isArray(rawPromptName) ? rawPromptName[0] : rawPromptName;
+    const rawPromptVer = request.headers["x-veyra-prompt-version"];
+    const promptVerStr = Array.isArray(rawPromptVer) ? rawPromptVer[0] : rawPromptVer;
+    const rawPromptDigest = request.headers["x-veyra-prompt-digest"];
+    const promptDigestStr = Array.isArray(rawPromptDigest) ? rawPromptDigest[0] : rawPromptDigest;
+    const hasPromptHeaders = Boolean(
+      promptNameHeader?.trim() || promptVerStr?.trim() || promptDigestStr?.trim(),
+    );
+
+    const scopes = identity.keyScopes ?? [];
+    const canEvalPin = scopes.includes("eval_runner");
+    const canSetPromptMeta =
+      scopes.includes("prompt_agent") || scopes.includes("eval_runner");
+
+    if (requestedEvalPin && !canEvalPin) {
+      return sendError(
+        reply,
+        403,
+        requestId,
+        "eval_pin_forbidden",
+        "permission_error",
+        "X-Veyra-Eval-Pin-Model is restricted to scoped eval_runner identities.",
+      );
+    }
+
+    if (hasPromptHeaders && !canSetPromptMeta) {
+      return sendError(
+        reply,
+        403,
+        requestId,
+        "prompt_metadata_forbidden",
+        "permission_error",
+        "Trusted prompt metadata headers are restricted to internal agent and eval_runner identities.",
+      );
+    }
+
+    let trustedPromptName: string | null =
+      hasPromptHeaders &&
+      promptNameHeader &&
+      /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(promptNameHeader.trim())
+        ? promptNameHeader.trim()
+        : null;
+    let trustedPromptVersion: number | null =
+      hasPromptHeaders && promptVerStr && /^\d+$/.test(promptVerStr.trim())
+        ? Number(promptVerStr.trim())
+        : null;
+    let trustedPromptDigest: string | null =
+      hasPromptHeaders &&
+      promptDigestStr &&
+      /^[a-f0-9]{8,64}$/i.test(promptDigestStr.trim())
+        ? promptDigestStr.trim().toLowerCase()
+        : null;
+
+    if (hasPromptHeaders && deps.resolvePromptSnapshot) {
+      if (!trustedPromptName || trustedPromptVersion === null || !trustedPromptDigest) {
+        return sendError(
+          reply,
+          400,
+          requestId,
+          "invalid_prompt_metadata",
+          "invalid_request_error",
+          "Prompt metadata requires valid name, integer version, and SHA digest.",
+        );
+      }
+      const verified = await deps.resolvePromptSnapshot(
+        identity.teamId,
+        trustedPromptName,
+        trustedPromptVersion,
+      );
+      if (!verified || verified.contentDigest.toLowerCase() !== trustedPromptDigest) {
+        trustedPromptName = null;
+        trustedPromptVersion = null;
+        trustedPromptDigest = null;
+        return sendError(
+          reply,
+          403,
+          requestId,
+          "prompt_metadata_mismatch",
+          "permission_error",
+          "Prompt metadata does not match an immutable snapshot for this team.",
+        );
+      }
     }
 
     const parsedBody = chatRequestSchema.safeParse(request.body);
@@ -898,11 +1021,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       compiledValidator = compiled.validator;
     }
 
-    const cacheDecision: TraceEventV2["cacheDecision"] = hasTools
-      ? "bypassed_tool_call"
-      : totalRedacted > 0
-        ? "bypassed_pii"
-        : "bypassed_disabled";
+    const cacheDecision: TraceEventV2["cacheDecision"] = evalPinModel
+      ? "bypassed_disabled"
+      : hasTools
+        ? "bypassed_tool_call"
+        : totalRedacted > 0
+          ? "bypassed_pii"
+          : "bypassed_disabled";
 
     // 5. Build candidate list from authenticated team's route snapshot + prices + measured TTFT.
     const rawCandidates: RouteCandidate[] = [];
@@ -993,15 +1118,29 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
     const effectivePolicy: RoutingPolicy =
       pinnedSnapshot?.policy ?? identity.policy ?? deps.defaultPolicy ?? "default";
 
-    const plan = planRoute({
+    const candidatePool = evalPinModel
+      ? rawCandidates.filter((c) => c.model === requestedModel)
+      : rawCandidates;
+
+    const planRaw = planRoute({
       requestedModel,
       policy: effectivePolicy,
-      candidates: rawCandidates,
+      candidates: candidatePool,
       configuredProviders,
       requiresTools: hasTools,
       requiresStream: wantsStream,
       nowMs: clock.now(),
     });
+    const firstSelected = planRaw.selected[0];
+    const plan = evalPinModel
+      ? {
+          ...planRaw,
+          selected: firstSelected ? [firstSelected] : [],
+          reason: firstSelected
+            ? `Eval exact-model pin: ${firstSelected.provider}/${firstSelected.model} (cross-model fallback disabled).`
+            : `Eval exact-model pin: requested model "${requestedModel}" is not enabled for this team.`,
+        }
+      : planRaw;
 
     if (plan.selected.length === 0) {
       deps.traceBuffer.tryOffer({
@@ -1146,6 +1285,9 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         route: "/v1/chat/completions",
         routeKey: pinnedRouteKey,
         routeVersion: pinnedRouteVersion,
+        promptName: trustedPromptName,
+        promptVersion: trustedPromptVersion,
+        promptDigest: trustedPromptDigest,
         environment: envName,
         requestedModel,
         routingPolicy: plan.policy,
