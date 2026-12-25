@@ -8,3 +8,4 @@ export * from "./teamAdmin.js";
 export * from "./routingStudio.js";
 export * from "./refundOrders.js";
 export * from "./promptsAndEvals.js";
+export * from "./semanticCache.js";

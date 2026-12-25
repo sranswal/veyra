@@ -38,6 +38,8 @@ async function main() {
       "GROQ_BASE_URL",
       "GROQ_MODEL",
       "TOMATO_EVAL_ENABLED",
+      "VEYRA_EMBEDDER_URL",
+      "VEYRA_APPROVED_FAQ_ROUTES",
     ],
   });
 
@@ -112,6 +114,14 @@ async function main() {
     requestTimeoutMs,
     firstEventTimeoutMs,
     idleTimeoutMs,
+    embedderUrl: process.env.VEYRA_EMBEDDER_URL,
+    ...(process.env.VEYRA_APPROVED_FAQ_ROUTES
+      ? {
+          approvedFaqRoutes: process.env.VEYRA_APPROVED_FAQ_ROUTES.split(",")
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+        }
+      : {}),
     clock: systemClock,
   });
 

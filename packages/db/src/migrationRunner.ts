@@ -121,6 +121,18 @@ async function verifyAlreadyMigratedSignature(
     const hasPromptCol = await columnExists(client, "trace_requests", "prompt_name");
     return hasPrompts && hasRuns && hasPromptCol;
   }
+  if (version === "0010_service_key_scopes_and_semantic_cache.sql") {
+    const hasScopes = await columnExists(client, "api_keys", "key_scopes");
+    const hasCacheCfg = await tableExists(client, "public.route_cache_configs");
+    const hasCacheEntries = await tableExists(client, "public.semantic_cache_entries");
+    const hasTraceReason = await columnExists(client, "trace_requests", "cache_reason");
+    return hasScopes && hasCacheCfg && hasCacheEntries && hasTraceReason;
+  }
+  if (version === "0011_approved_faq_records.sql") {
+    const hasFaq = await tableExists(client, "public.approved_faq_records");
+    const hasFaqId = await columnExists(client, "semantic_cache_entries", "approved_faq_id");
+    return hasFaq && hasFaqId;
+  }
   return false;
 }
 

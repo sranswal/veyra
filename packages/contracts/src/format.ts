@@ -89,6 +89,10 @@ export function formatCacheDecision(decision: CacheDecision): string {
       return "Bypassed · PII";
     case "bypassed_disabled":
       return "Bypassed · disabled";
+    case "bypassed_ineligible":
+      return "Bypassed · ineligible";
+    case "cache_unavailable":
+      return "Cache unavailable";
   }
 }
 

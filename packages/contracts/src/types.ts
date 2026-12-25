@@ -36,7 +36,9 @@ export type CacheDecision =
   | "miss"
   | "bypassed_tool_call"
   | "bypassed_pii"
-  | "bypassed_disabled";
+  | "bypassed_disabled"
+  | "bypassed_ineligible"
+  | "cache_unavailable";
 
 /**
  * Canonical lowercase provider identifiers used internally across services and APIs.
@@ -135,6 +137,12 @@ export interface TraceRecord {
   redactedCategories: readonly RedactionSummaryItem[];
   cacheDecision: CacheDecision;
   cacheEligible: boolean;
+  cacheSimilarity?: number | null;
+  cacheThreshold?: number | null;
+  cacheAgeMs?: number | null;
+  cacheExpiresAtIso?: string | null;
+  cacheReason?: string | null;
+  cacheSourceRevision?: string | null;
   outcomeVerdict: OutcomeVerdict;
   outcomeLabel: string;
   outcomeHeadline: string;
@@ -253,6 +261,12 @@ export interface TraceEventV1 {
   streamed: boolean;
   cacheDecision: CacheDecision;
   cacheEligible: boolean;
+  cacheSimilarity?: number | null;
+  cacheThreshold?: number | null;
+  cacheAgeMs?: number | null;
+  cacheExpiresAtIso?: string | null;
+  cacheReason?: string | null;
+  cacheSourceRevision?: string | null;
   redactionCounts: Partial<Record<RedactionCategory, number>>;
   promptTokens: number | null;
   completionTokens: number | null;
@@ -302,6 +316,12 @@ export interface TraceEventV2 {
   finalProvider: ProviderId | null;
   cacheDecision: CacheDecision;
   cacheEligible: boolean;
+  cacheSimilarity?: number | null;
+  cacheThreshold?: number | null;
+  cacheAgeMs?: number | null;
+  cacheExpiresAtIso?: string | null;
+  cacheReason?: string | null;
+  cacheSourceRevision?: string | null;
   redactionCounts: Partial<Record<RedactionCategory, number>>;
   promptTokens: number | null;
   completionTokens: number | null;

@@ -1,6 +1,7 @@
 import {
   computeNearestRankPercentile,
   type ActivityOutcomeFilter,
+  type CacheMetricsSummary,
   type OverviewBucket,
   type OverviewResponse,
   type ProviderId,
@@ -110,6 +111,55 @@ function formatIstIntervalLabel(fromIso: string, toIso: string): string {
   return `${fromDay} ${fromTime} – ${toDay} ${toTime} IST`;
 }
 
+/**
+ * Shared authoritative cache metrics computation across memory and PostgreSQL adapters.
+ * Acceptance rule: hitRate = hits / (hits + misses) — e.g. 2 hits, 3 misses, 4 bypasses,
+ * 1 unavailable -> 40% (2/5). Returns null when eligible denominator is 0.
+ */
+export function computeCacheMetrics(
+  events: readonly Pick<TraceEventV2, "cacheDecision">[],
+): CacheMetricsSummary {
+  let hits = 0;
+  let misses = 0;
+  let bypassedCount = 0;
+  let unavailableCount = 0;
+  let unknownLegacyCount = 0;
+
+  for (const ev of events) {
+    switch (ev.cacheDecision) {
+      case "hit":
+        hits += 1;
+        break;
+      case "miss":
+        misses += 1;
+        break;
+      case "bypassed_tool_call":
+      case "bypassed_pii":
+      case "bypassed_disabled":
+      case "bypassed_ineligible":
+        bypassedCount += 1;
+        break;
+      case "cache_unavailable":
+        unavailableCount += 1;
+        break;
+      default:
+        unknownLegacyCount += 1;
+        break;
+    }
+  }
+  const eligibleLookups = hits + misses;
+  return {
+    eligibleLookups,
+    hits,
+    misses,
+    hitRate: eligibleLookups > 0 ? hits / eligibleLookups : null,
+    bypassedCount,
+    unavailableCount,
+    unknownLegacyCount,
+    providerCallsAvoided: hits,
+  };
+}
+
 export function classifyTerminalOutcome(ev: {
   gatewayStatus: TraceEventV2["gatewayStatus"];
   usedFallback: boolean;
@@ -213,6 +263,7 @@ function buildOverviewFromRecords(params: {
   let blockedCount = 0;
   let repairedCount = 0;
 
+  const inWindowEvents: TraceEventV2[] = [];
   for (const ev of events) {
     const list = teamEvents.get(ev.teamId);
     if (!list) continue;
@@ -220,6 +271,7 @@ function buildOverviewFromRecords(params: {
     if (!Number.isFinite(ts) || ts < fromMs || ts >= toMs) continue;
 
     list.push(ev);
+    inWindowEvents.push(ev);
     allDurations.push(ev.totalDurationMs);
 
     const cat = classifyTerminalOutcome(ev);
@@ -353,6 +405,7 @@ function buildOverviewFromRecords(params: {
     settledMicroInr: totalSettledMicroInr,
     pendingHoldCount: totalPendingHoldCount,
     unpricedAttemptCount: totalUnpricedAttemptCount,
+    cacheStats: computeCacheMetrics(inWindowEvents),
     buckets,
     teams: teamRows,
     lastUpdatedIso: new Date().toISOString(),

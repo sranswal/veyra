@@ -1,33 +1,73 @@
 # Veyra
 
+## Public evaluation guide
+
+Open the site in a new browser window. The root opens the refund sandbox.
+No sign-in is needed. Use synthetic data only. Send the sample message, confirm
+the mock refund and open its trace. Try the provider failure option, Routes and
+Prompts. Browser workspaces start as Support Owner and reset after inactivity or restart.
+
+The browser sandbox uses synthetic inference. The API reports its mode at
+`/healthz` and in the `X-Veyra-Inference` response header. The default evaluation
+profile uses deterministic replies, example token counts and mock prices.
+These are not real provider quality or performance measurements.
+
+### Reproduce the hosted build
+
+Use Node 24 and pnpm 10.12.1 from the repository root.
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm build
+pnpm --filter @veyra/admin exec vite build --mode live --outDir dist-live
+$env:TOMATO_EVAL_ENABLED="true"
+node scripts/public-demo.mjs
+```
+
+Open http://127.0.0.1:8080. The public profile uses no local Docker.
+The exact evaluation paths are POST /api/eval/team, GET /api/eval/providers
+and POST /v1/chat/completions. Use the issued bearer key, model auto and
+optional X-Tomato-Chaos header with fail-provider=groq or fail-provider=gemini.
+Use only isolated free-tier accounts for a public evaluation. Live evaluation
+requires GROQ_API_KEY, GROQ_MODEL, GEMINI_API_KEY, GEMINI_MODEL and
+VEYRA_LIVE_INFERENCE=true on the host. The interactive UI stays simulated.
+Never save credentials in Git. See [architecture](ARCHITECTURE.md).
+
+### AI usage log
+
+ChatGPT/Codex helped with product design, architecture, review, test planning,
+documentation and the public hosting entrypoint. Antigravity assisted with
+implementation, UI iteration and automated testing. Synthetic provider tests
+are separate from real inference, database and load-test evidence.
+
 Tomato's internal AI gateway for 40 product teams across five providers.
 
 Product engineers should be able to trace a failed refund, replay it safely,
 compare a fix across models and promote a prompt without redeploying their app.
 Platform administrators manage keys, routing, privacy and spend across teams.
 
-**Status** · Milestone 01 complete (console foundation). **Milestones 02–06.1
-implemented** (infra Compose, Drizzle migrations `0001`–`0009` with
+**Status** · Milestone 01 complete (console foundation). **Milestones 02–07
+implemented** (infra Compose, Drizzle migrations `0001`–`0010` with
 checksum-verified transactional runner, provisioning CLI, OpenAI/Groq adapters,
 gateway routing/resilience/chaos, testable runtime factories
-`createControlPlaneRuntime`, `createGatewayRuntime`, and
-`createRefundAgentRuntime`, named-route resolution & `routeKey` drill-down,
-dynamic per-key RPM limits, per-attempt budget reservations & open-hold
-recovery, literal Unicode/Hindi blocked-topic enforcement, hardened PII
-redaction, bounded Ajv JSON schema validation with single automatic repair,
-workspace RBAC/sessions & GitHub OAuth behind config, team administration
-`/teams`, Routing Studio `/routes`, isolated Chaos Playground, route-scoped
-Privacy Lens, `apps/refund-agent` with explicit one-use confirmation and
-registry prompt pinning, immutable **Prompt Registry** (`/prompts`), typed
-single-pass template preview & line diff, versioned 20-case refund dataset,
-**`services/eval-runner`** with production **BullMQ/Redis queue & executable
-worker (`workerMain.ts`)** plus deterministic memory queue, server-derived
-environment & transactional release-gate enforcement, scoped internal gateway
-headers (`eval_runner`, `prompt_agent`), and **Evaluation Studio**
-(`/evals/:runId`)). Live verification against Docker PostgreSQL/Redis/BullMQ,
-real GitHub OAuth, and real OpenAI/Groq credentials remains **blocked /
-unverified** locally (use `pnpm test:infra` and `pnpm test:infra:06` once
-Docker is available).
+`createControlPlaneBootstrap`, `createControlPlaneRuntime`,
+`createGatewayRuntime`, and `createRefundAgentRuntime`, persistent
+`api_keys.key_scopes` service scopes, trusted prompt snapshot verification,
+named-route resolution & `routeKey` drill-down, dynamic per-key RPM limits,
+per-attempt budget reservations & open-hold recovery, literal Unicode/Hindi
+blocked-topic enforcement, hardened PII redaction, bounded Ajv JSON schema
+validation with single automatic repair, workspace RBAC/sessions & GitHub OAuth
+behind config, team administration `/teams`, Routing Studio `/routes`, isolated
+Chaos Playground, route-scoped Privacy Lens, `apps/refund-agent` with explicit
+one-use confirmation and registry prompt pinning, immutable **Prompt Registry**
+(`/prompts`), **`services/eval-runner`** with BullMQ/Redis queue & executable
+worker (`workerMain.ts`), **Evaluation Studio** (`/evals/:runId`), and
+default-off **Semantic Cache** with `pgvector` + isolated memory vector store,
+strict tenant/revision partitioning, pair-level safety guards, cache evidence
+in traces, and Cache Policy UI in Routing Studio). Live verification against
+Docker PostgreSQL (`pgvector`)/Redis/BullMQ, real local Transformers.js MiniLM
+embeddings, real GitHub OAuth, and real OpenAI/Groq credentials remains
+**blocked / unverified** locally.
 
 ## Design handoff
 
@@ -70,6 +110,16 @@ npx.cmd pnpm@10.12.1 sim:04b
 npx.cmd pnpm@10.12.1 sim:04c
 npx.cmd pnpm@10.12.1 sim:05
 npx.cmd pnpm@10.12.1 sim:06
+npx.cmd pnpm@10.12.1 sim:07
+
+# Operator-only scoped service-key provisioning (writes raw secret ONLY to --out, never stdout):
+# DATABASE_URL=... VEYRA_KEY_PEPPER=... node scripts/provision-scoped-key.mjs issue --team support --scope eval_runner --label runner-v1 --out .secrets/eval.key
+
+# Runnable loopback local embedding service (Transformers.js + pinned MiniLM artifact, zero external API calls):
+# EMBEDDER_CACHE_DIR=.models/hf npx.cmd pnpm@10.12.1 start:embedder
+
+# No-Docker real local embedding quality gate (fails explicitly when VEYRA_EMBEDDER_URL is unset):
+# VEYRA_EMBEDDER_URL=http://127.0.0.1:8080 npx.cmd pnpm@10.12.1 verify:embeddings
 
 # One-command 06 Prompt Registry + Evaluation Studio + Refund Sandbox simulation (SIMULATION ONLY):
 node scripts/sim-06.mjs --serve

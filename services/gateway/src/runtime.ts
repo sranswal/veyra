@@ -1,5 +1,12 @@
 import type { ProviderId } from "@veyra/contracts";
-import { createPostgresRoutingStudioStore, type RoutingStudioStore } from "@veyra/db";
+import {
+  createPgPromptEvalStore,
+  createPgSemanticCacheStore,
+  createPostgresRoutingStudioStore,
+  type PromptEvalStore,
+  type RoutingStudioStore,
+  type SemanticCacheStore,
+} from "@veyra/db";
 import type { ProviderAdapter } from "@veyra/provider-adapters";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
@@ -7,6 +14,7 @@ import { createPostgresBudgetLedger, type BudgetLedger } from "./accounting.js";
 import { createPostgresKeyAuthenticator, type KeyAuthenticator } from "./auth.js";
 import { createRedisCircuitBreaker, type CircuitBreaker } from "./breaker.js";
 import { systemClock, type Clock } from "./clock.js";
+import { createLocalHttpEmbeddingClient, type EmbeddingClient } from "./embedder.js";
 import { createPostgresEvalTeamProvisioner, type EvalTeamProvisioner } from "./evalTeams.js";
 import { createRedisRateLimiter, type RateLimiter } from "./rateLimiter.js";
 import { buildGatewayServer } from "./server.js";
@@ -24,6 +32,9 @@ export interface GatewayRuntimeDeps {
   requestTimeoutMs: number;
   firstEventTimeoutMs: number;
   idleTimeoutMs: number;
+  /** Optional loopback local embedding server URL (never external!). */
+  embedderUrl?: string | undefined;
+  approvedFaqRoutes?: readonly string[] | undefined;
   clock?: Clock;
   /** Optional injectable boundaries for testing the real entrypoint composition cleanly. */
   overrides?: {
@@ -32,6 +43,9 @@ export interface GatewayRuntimeDeps {
     rateLimiter?: RateLimiter;
     budgetLedger?: BudgetLedger;
     routingStudioStore?: RoutingStudioStore;
+    promptEvalStore?: PromptEvalStore;
+    semanticCacheStore?: SemanticCacheStore;
+    embeddingClient?: EmbeddingClient;
     evalTeamProvisioner?: EvalTeamProvisioner;
   };
 }
@@ -46,6 +60,15 @@ export function createGatewayRuntime(deps: GatewayRuntimeDeps) {
   const clock = deps.clock ?? systemClock;
   const routingStudioStore =
     deps.overrides?.routingStudioStore ?? createPostgresRoutingStudioStore(pool);
+  const promptEvalStore =
+    deps.overrides?.promptEvalStore ?? createPgPromptEvalStore(pool);
+  const semanticCacheStore =
+    deps.overrides?.semanticCacheStore ?? createPgSemanticCacheStore(pool);
+  const embeddingClient =
+    deps.overrides?.embeddingClient ??
+    (deps.embedderUrl
+      ? createLocalHttpEmbeddingClient({ baseUrl: deps.embedderUrl })
+      : undefined);
 
   const authenticator =
     deps.overrides?.authenticator ?? createPostgresKeyAuthenticator(pool, deps.pepper);
@@ -85,6 +108,17 @@ export function createGatewayRuntime(deps: GatewayRuntimeDeps) {
     budgetLedger,
     routeSnapshotProvider: (teamId, routeKey) =>
       routingStudioStore.getActiveRouteSnapshot(teamId, routeKey),
+    semanticCacheStore,
+    ...(embeddingClient ? { embeddingClient } : {}),
+    ...(deps.approvedFaqRoutes ? { approvedFaqRoutes: deps.approvedFaqRoutes } : {}),
+    resolvePromptSnapshot: async (teamId, promptName, version) => {
+      const rec = await promptEvalStore.getPromptVersionByNumber(
+        teamId,
+        promptName,
+        version,
+      );
+      return rec ? { contentDigest: rec.contentDigest } : null;
+    },
     ...(evalTeamProvisioner ? { evalTeamProvisioner } : {}),
     clock,
     evalEnabled: deps.evalEnabled,

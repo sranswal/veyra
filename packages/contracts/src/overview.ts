@@ -1,3 +1,5 @@
+import type { CacheMetricsSummary } from "./cache.js";
+
 export type WorkspaceRole =
   | "platform_operator"
   | "aggregate_viewer"
@@ -98,6 +100,8 @@ export interface OverviewResponse {
   settledMicroInr: number;
   pendingHoldCount: number;
   unpricedAttemptCount: number;
+  /** Optional authoritative semantic-cache hit-rate summary (hits / (hits + misses)). */
+  cacheStats?: CacheMetricsSummary;
   buckets: readonly OverviewBucket[];
   teams: readonly TeamOverviewRow[];
   lastUpdatedIso: string;
@@ -302,6 +306,29 @@ export function parseOverviewResponse(value: unknown): OverviewResponse | null {
     });
   }
 
+  const rawCache = value.cacheStats;
+  const cacheStats =
+    isObj(rawCache) &&
+    isNum(rawCache.eligibleLookups) &&
+    isNum(rawCache.hits) &&
+    isNum(rawCache.misses) &&
+    isNullOrNum(rawCache.hitRate) &&
+    isNum(rawCache.bypassedCount) &&
+    isNum(rawCache.unavailableCount) &&
+    isNum(rawCache.unknownLegacyCount) &&
+    isNum(rawCache.providerCallsAvoided)
+      ? {
+          eligibleLookups: rawCache.eligibleLookups,
+          hits: rawCache.hits,
+          misses: rawCache.misses,
+          hitRate: rawCache.hitRate,
+          bypassedCount: rawCache.bypassedCount,
+          unavailableCount: rawCache.unavailableCount,
+          unknownLegacyCount: rawCache.unknownLegacyCount,
+          providerCallsAvoided: rawCache.providerCallsAvoided,
+        }
+      : undefined;
+
   return {
     scopeLabel: value.scopeLabel,
     selectedTeamSlug: value.selectedTeamSlug,
@@ -325,6 +352,7 @@ export function parseOverviewResponse(value: unknown): OverviewResponse | null {
     settledMicroInr: value.settledMicroInr,
     pendingHoldCount: value.pendingHoldCount,
     unpricedAttemptCount: value.unpricedAttemptCount,
+    ...(cacheStats ? { cacheStats } : {}),
     buckets,
     teams,
     lastUpdatedIso: value.lastUpdatedIso,

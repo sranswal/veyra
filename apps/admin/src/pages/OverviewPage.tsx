@@ -374,6 +374,34 @@ export function OverviewPage({
             </div>
           ) : null}
 
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "8px 24px",
+              padding: "10px 0",
+              borderTop: "1px solid var(--veyra-divider)",
+              borderBottom: "1px solid var(--veyra-divider)",
+              margin: "12px 0",
+              fontSize: "13px",
+              fontVariantNumeric: "tabular-nums",
+            }}
+            data-testid="overview-cache-strip"
+          >
+            <span>
+              <strong>Cache hit rate:</strong>{" "}
+              {data.cacheStats && data.cacheStats.hitRate !== null
+                ? `${Math.round(data.cacheStats.hitRate * 100)}% (${data.cacheStats.hits}/${data.cacheStats.eligibleLookups})`
+                : "—"}
+            </span>
+            <span style={{ color: "var(--veyra-secondary)" }}>
+              Hits: {data.cacheStats?.hits ?? 0} · Misses: {data.cacheStats?.misses ?? 0} ·
+              Bypassed: {data.cacheStats?.bypassedCount ?? 0} · Unavailable:{" "}
+              {data.cacheStats?.unavailableCount ?? 0} · Calls avoided:{" "}
+              {data.cacheStats?.providerCallsAvoided ?? 0}
+            </span>
+          </div>
+
           <p className={styles.summary}>
             {data.totalRequests === 0 ? (
               "No requests recorded in this UTC interval."

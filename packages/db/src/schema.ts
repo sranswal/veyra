@@ -64,6 +64,7 @@ export const apiKeys = pgTable(
     keyDigest: text("key_digest").notNull(),
     label: text("label").notNull(),
     rpmLimit: integer("rpm_limit"),
+    keyScopes: jsonb("key_scopes").$type<string[]>().notNull().default([]),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })

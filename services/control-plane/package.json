@@ -12,6 +12,7 @@
   "dependencies": {
     "@veyra/contracts": "workspace:*",
     "@veyra/db": "workspace:*",
+    "@veyra/eval-runner": "workspace:*",
     "fastify": "5.12.10",
     "pg": "8.23.1"
   },

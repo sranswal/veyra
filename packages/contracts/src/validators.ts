@@ -90,6 +90,8 @@ const CACHE_DECISIONS = new Set<CacheDecision>([
   "bypassed_tool_call",
   "bypassed_pii",
   "bypassed_disabled",
+  "bypassed_ineligible",
+  "cache_unavailable",
 ]);
 const REDACTION_CATEGORIES = new Set<RedactionCategory>([
   "phone",
@@ -362,6 +364,12 @@ export function parseTraceRecord(value: unknown): TraceRecord | null {
   if (isNullableString(value.promptDigest)) {
     record.promptDigest = value.promptDigest;
   }
+  if (isNullableNumber(value.cacheSimilarity)) record.cacheSimilarity = value.cacheSimilarity;
+  if (isNullableNumber(value.cacheThreshold)) record.cacheThreshold = value.cacheThreshold;
+  if (isNullableNumber(value.cacheAgeMs)) record.cacheAgeMs = value.cacheAgeMs;
+  if (isNullableString(value.cacheExpiresAtIso)) record.cacheExpiresAtIso = value.cacheExpiresAtIso;
+  if (isNullableString(value.cacheReason)) record.cacheReason = value.cacheReason;
+  if (isNullableString(value.cacheSourceRevision)) record.cacheSourceRevision = value.cacheSourceRevision;
   if (isString(value.localeNote)) {
     record.localeNote = value.localeNote;
   }
@@ -667,6 +675,12 @@ export function parseTraceEventV2(value: unknown): TraceEventV2 | null {
   if (isNullableString(value.promptDigest)) {
     outEvent.promptDigest = value.promptDigest;
   }
+  if (isNullableNumber(value.cacheSimilarity)) outEvent.cacheSimilarity = value.cacheSimilarity;
+  if (isNullableNumber(value.cacheThreshold)) outEvent.cacheThreshold = value.cacheThreshold;
+  if (isNullableNumber(value.cacheAgeMs)) outEvent.cacheAgeMs = value.cacheAgeMs;
+  if (isNullableString(value.cacheExpiresAtIso)) outEvent.cacheExpiresAtIso = value.cacheExpiresAtIso;
+  if (isNullableString(value.cacheReason)) outEvent.cacheReason = value.cacheReason;
+  if (isNullableString(value.cacheSourceRevision)) outEvent.cacheSourceRevision = value.cacheSourceRevision;
   if (isNullableString(value.limitResetAtIso)) {
     outEvent.limitResetAtIso = value.limitResetAtIso;
   }

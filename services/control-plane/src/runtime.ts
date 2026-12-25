@@ -7,6 +7,7 @@ import type {
 } from "@veyra/contracts";
 import {
   createPgPromptEvalStore,
+  createPgSemanticCacheStore,
   createPostgresOverviewStore,
   createPostgresRoutingStudioStore,
   createPostgresTeamAdminStore,
@@ -14,6 +15,7 @@ import {
   type OverviewStore,
   type PromptEvalStore,
   type RoutingStudioStore,
+  type SemanticCacheStore,
   type TeamAdminStore,
   type TeamRecord,
   type TraceStore,
@@ -45,6 +47,7 @@ export interface ControlPlaneRuntimeDeps {
     teamAdminStore?: TeamAdminStore;
     routingStudioStore?: RoutingStudioStore;
     promptEvalStore?: PromptEvalStore;
+    semanticCacheStore?: SemanticCacheStore;
   };
 }
 
@@ -97,6 +100,8 @@ export function createControlPlaneRuntime(deps: ControlPlaneRuntimeDeps) {
     deps.stores?.routingStudioStore ?? createPostgresRoutingStudioStore(pool);
   const promptEvalStore =
     deps.stores?.promptEvalStore ?? createPgPromptEvalStore(pool);
+  const semanticCacheStore =
+    deps.stores?.semanticCacheStore ?? createPgSemanticCacheStore(pool);
   const teamAdminStore =
     deps.stores?.teamAdminStore ??
     (deps.keyPepper && deps.keyPepper.length >= 16
@@ -135,6 +140,7 @@ export function createControlPlaneRuntime(deps: ControlPlaneRuntimeDeps) {
     overviewStore,
     routingStudioStore,
     promptEvalStore,
+    semanticCacheStore,
     ...(deps.evalModels ? { evalModels: deps.evalModels } : {}),
     ...(deps.onEnqueueEvalRun ? { onEnqueueEvalRun: deps.onEnqueueEvalRun } : {}),
     ...(deps.onCancelEvalRun ? { onCancelEvalRun: deps.onCancelEvalRun } : {}),

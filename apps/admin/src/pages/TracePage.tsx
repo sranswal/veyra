@@ -394,6 +394,41 @@ export function TracePage({
                 {formatCacheDecision(trace.cacheDecision)}
               </dd>
             </div>
+            {trace.cacheSimilarity !== undefined && trace.cacheSimilarity !== null ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Cosine similarity</dt>
+                <dd className={styles.factValue}>
+                  {trace.cacheSimilarity.toFixed(3)}
+                  {trace.cacheThreshold !== undefined && trace.cacheThreshold !== null
+                    ? ` (min ${trace.cacheThreshold.toFixed(2)})`
+                    : ""}
+                </dd>
+              </div>
+            ) : null}
+            {trace.cacheAgeMs !== undefined && trace.cacheAgeMs !== null ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Cache age</dt>
+                <dd className={styles.factValue}>{formatDuration(trace.cacheAgeMs)}</dd>
+              </div>
+            ) : null}
+            {trace.cacheExpiresAtIso ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Cache expires</dt>
+                <dd className={styles.factValue}>{trace.cacheExpiresAtIso}</dd>
+              </div>
+            ) : null}
+            {trace.cacheSourceRevision ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Source revision</dt>
+                <dd className={styles.factValue}>{trace.cacheSourceRevision}</dd>
+              </div>
+            ) : null}
+            {trace.cacheReason ? (
+              <div className={styles.factCell}>
+                <dt className={styles.factLabel}>Cache detail</dt>
+                <dd className={styles.factValue}>{trace.cacheReason}</dd>
+              </div>
+            ) : null}
             <div className={styles.factCell}>
               <dt className={styles.factLabel}>Finish reason</dt>
               <dd className={styles.factValue}>

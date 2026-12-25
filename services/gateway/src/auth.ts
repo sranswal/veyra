@@ -36,6 +36,16 @@ interface AuthQueryRow {
   budget_micro_inr: string | null;
   blocked_topics: string[];
   expires_at: Date | null;
+  key_scopes?: unknown;
+}
+
+function parseKeyScopes(raw: unknown): Array<"eval_runner" | "prompt_agent"> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<"eval_runner" | "prompt_agent"> = [];
+  for (const item of raw as unknown[]) {
+    if (item === "eval_runner" || item === "prompt_agent") out.push(item);
+  }
+  return out;
 }
 
 export function createPostgresKeyAuthenticator(
@@ -48,6 +58,7 @@ export function createPostgresKeyAuthenticator(
       const res = await pool.query<AuthQueryRow>(
         `SELECT
            k.id AS key_id,
+           k.key_scopes,
            t.id AS team_id,
            t.slug AS team_slug,
            t.name AS team_name,
@@ -100,6 +111,7 @@ export function createPostgresKeyAuthenticator(
           row.budget_micro_inr === null ? null : Number(row.budget_micro_inr),
         blockedTopics: row.blocked_topics,
         expiresAtIso: row.expires_at ? row.expires_at.toISOString() : null,
+        keyScopes: parseKeyScopes(row.key_scopes),
       };
     },
   };

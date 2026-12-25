@@ -189,6 +189,9 @@ importers:
       '@veyra/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@veyra/eval-runner':
+        specifier: workspace:*
+        version: link:../eval-runner
       fastify:
         specifier: 5.12.10
         version: 5.12.10
@@ -202,6 +205,22 @@ importers:
       '@types/pg':
         specifier: 8.23.1
         version: 8.23.1
+
+  services/embedder:
+    dependencies:
+      '@veyra/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      fastify:
+        specifier: 5.12.10
+        version: 5.12.10
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.5
+        version: 24.19.5
 
   services/eval-runner:
     dependencies:

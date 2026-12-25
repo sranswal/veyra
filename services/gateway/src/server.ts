@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
+  detectLocale,
+  evaluateCacheEligibility,
   normalizeProviderId,
   type ApiErrorEnvelope,
   type AttemptKind,
@@ -11,9 +13,12 @@ import {
   type ProviderId,
   type RouteDeploymentConfig,
   type SchemaValidationStatus,
+  type SemanticCachePartitionKey,
   type TraceEventAttempt,
   type TraceEventV2,
 } from "@veyra/contracts";
+import type { SemanticCacheStore } from "@veyra/db";
+import type { EmbeddingClient } from "./embedder.js";
 import {
   IncrementalSseParser,
   StreamAccumulator,
@@ -100,6 +105,11 @@ export interface GatewayDeps {
       >
     >
   >;
+  /** Optional semantic cache store + local embedding client (default OFF unless enabled per route). */
+  semanticCacheStore?: SemanticCacheStore;
+  embeddingClient?: EmbeddingClient;
+  /** Routes explicitly approved for read-only FAQ semantic caching (default: ["faq"]). */
+  approvedFaqRoutes?: readonly string[];
   /**
    * Optional verifier checking trusted prompt metadata headers against the team's
    * immutable prompt snapshot (required in production for prompt_agent/eval_runner keys).
@@ -586,7 +596,17 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         ? promptDigestStr.trim().toLowerCase()
         : null;
 
-    if (hasPromptHeaders && deps.resolvePromptSnapshot) {
+    if (hasPromptHeaders) {
+      if (!deps.resolvePromptSnapshot) {
+        return sendError(
+          reply,
+          403,
+          requestId,
+          "prompt_metadata_unverifiable",
+          "permission_error",
+          "Prompt metadata verifier is not configured; private metadata rejected.",
+        );
+      }
       if (!trustedPromptName || trustedPromptVersion === null || !trustedPromptDigest) {
         return sendError(
           reply,
@@ -1021,13 +1041,250 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
       compiledValidator = compiled.validator;
     }
 
-    const cacheDecision: TraceEventV2["cacheDecision"] = evalPinModel
-      ? "bypassed_disabled"
-      : hasTools
-        ? "bypassed_tool_call"
-        : totalRedacted > 0
-          ? "bypassed_pii"
-          : "bypassed_disabled";
+    let cacheDecision: TraceEventV2["cacheDecision"] = "bypassed_disabled";
+    let cacheEligible = false;
+    let cacheSimilarity: number | null = null;
+    let cacheThreshold: number | null = null;
+    let cacheAgeMs: number | null = null;
+    let cacheExpiresAtIso: string | null = null;
+    let cacheReason: string | null = null;
+    let cacheSourceRevision: string | null = null;
+
+    let pendingCacheWrite: {
+      partition: SemanticCachePartitionKey;
+      question: string;
+      embedding: readonly number[];
+      ttlSeconds: number;
+      configRevision: number;
+      sourceRevision: string;
+    } | null = null;
+
+    const approvedFaqSet = new Set(
+      (deps.approvedFaqRoutes ?? ["faq"]).map((r) => r.trim().toLowerCase()),
+    );
+    const typedMsgs: Array<{ role?: unknown; content?: unknown }> = Array.isArray(
+      redactedRequest.messages,
+    )
+      ? redactedRequest.messages.filter(
+          (m): m is { role?: unknown; content?: unknown } =>
+            typeof m === "object" && m !== null && !Array.isArray(m),
+        )
+      : [];
+    const userMsgs = typedMsgs.filter((m) => m.role === "user");
+    const singleUserText =
+      userMsgs.length === 1 && typeof userMsgs[0]?.content === "string"
+        ? userMsgs[0].content
+        : "";
+    const chaosActive = parseChaosFailProvider(request.headers["x-tomato-chaos"], evalEnabled) !== null;
+
+    const hasUnsupportedRole = typedMsgs.some(
+      (m) => m.role !== "user" && m.role !== "system",
+    );
+    const hasCustomSystemPrompt = typedMsgs.some(
+      (m) => m.role === "system" && typeof m.content === "string" && m.content.trim().length > 0 && !trustedPromptName,
+    );
+
+    if (deps.semanticCacheStore) {
+      let cacheCfg = null;
+      try {
+        cacheCfg = await deps.semanticCacheStore.getConfig(
+          identity.teamId,
+          envName,
+          pinnedRouteKey,
+        );
+      } catch {
+        cacheDecision = "cache_unavailable";
+        cacheReason = "Semantic cache configuration store unavailable; bypassed safely.";
+      }
+
+      if (cacheCfg !== null && cacheDecision !== "cache_unavailable") {
+        const elig = evaluateCacheEligibility({
+          config: cacheCfg,
+          routeKey: pinnedRouteKey,
+          userMessage: singleUserText,
+          totalMessages: redactedRequest.messages.length,
+          userMessageCount: userMsgs.length,
+          hasTools,
+          hasJsonSchema: parsedFormat.kind === "json_schema",
+          hasJsonObject: parsedFormat.kind === "json_object",
+          hasUnsupportedRole,
+          hasCustomSystemPrompt,
+          hasRedactions: totalRedacted > 0,
+          evalPinModel,
+          chaosActive,
+          temperature: bodyData.temperature,
+          isApprovedFaqRoute: approvedFaqSet.has(pinnedRouteKey),
+        });
+        cacheDecision = elig.cacheDecision;
+        cacheEligible = elig.eligible;
+        cacheReason = elig.reason;
+        cacheThreshold = elig.eligible ? cacheCfg.similarityThreshold : null;
+
+        if (elig.eligible) {
+          if (!deps.embeddingClient) {
+            cacheDecision = "cache_unavailable";
+            cacheEligible = false;
+            cacheReason = "Local embedding service is not configured; bypassed safely.";
+          } else {
+            try {
+              const emb = await deps.embeddingClient.embed(singleUserText);
+              const systemContextText = typedMsgs
+                .filter((m) => m.role === "system")
+                .map((m) => (typeof m.content === "string" ? m.content : ""))
+                .join("\n");
+              const digestHex = (s: string) =>
+                createHash("sha256").update(s).digest("hex").slice(0, 16);
+              const partition: SemanticCachePartitionKey = {
+                teamId: identity.teamId,
+                environment: envName,
+                routeKey: pinnedRouteKey,
+                routeVersion: pinnedRouteVersion ?? 0,
+                promptName: trustedPromptName ?? "",
+                promptVersion: trustedPromptVersion ?? 0,
+                promptDigest: trustedPromptDigest ?? "",
+                knowledgeRevision: cacheCfg.knowledgeRevision,
+                embeddingModelRevision: emb.modelRevision,
+                locale: detectLocale(singleUserText),
+                modelKey: requestedModel,
+                generationParamsDigest: digestHex(
+                  JSON.stringify({
+                    temperature: bodyData.temperature ?? "unset",
+                    max_tokens: bodyData.max_tokens ?? defaultMaxCompletionTokens,
+                  }),
+                ),
+                effectiveContextDigest: digestHex(systemContextText),
+              };
+              const sourceRevision = `route:${pinnedRouteKey}@v${pinnedRouteVersion ?? 0}|kb:${cacheCfg.knowledgeRevision}|prm:${trustedPromptName ?? "none"}@v${trustedPromptVersion ?? 0}`;
+              const lookup = await deps.semanticCacheStore.lookup({
+                partition,
+                question: singleUserText,
+                embedding: emb.vector,
+                threshold: cacheCfg.similarityThreshold,
+                nowMs: clock.now(),
+              });
+              cacheSimilarity = lookup.similarity;
+              cacheThreshold = lookup.threshold;
+              cacheAgeMs = lookup.ageMs;
+              cacheReason = lookup.reason;
+              cacheSourceRevision = lookup.entry?.approvedSourceRevision ?? sourceRevision;
+
+              if (lookup.outcome === "hit" && lookup.entry) {
+                cacheDecision = "hit";
+                cacheExpiresAtIso = new Date(lookup.entry.expiresAtMs).toISOString();
+                const responseId = `chatcmpl_cache_${randomUUID().slice(0, 12)}`;
+                deps.traceBuffer.tryOffer({
+                  schemaVersion: 2,
+                  eventId: `evt_${randomUUID()}`,
+                  requestId,
+                  teamId: identity.teamId,
+                  teamSlug: identity.teamSlug,
+                  route: "/v1/chat/completions",
+                  routeKey: pinnedRouteKey,
+                  routeVersion: pinnedRouteVersion,
+                  promptName: trustedPromptName,
+                  promptVersion: trustedPromptVersion,
+                  promptDigest: trustedPromptDigest,
+                  environment: envName,
+                  requestedModel,
+                  routingPolicy: "semantic_cache_hit",
+                  routingReason: lookup.reason,
+                  startedAtIso,
+                  finishedAtIso: new Date(clock.now()).toISOString(),
+                  totalDurationMs: Math.max(0, clock.now() - startClockMs),
+                  gatewayStatus: "delivered",
+                  finishReason: "stop",
+                  errorCode: null,
+                  streamed: wantsStream,
+                  usedFallback: false,
+                  finalProvider: null,
+                  cacheDecision: "hit",
+                  cacheEligible: true,
+                  cacheSimilarity,
+                  cacheThreshold,
+                  cacheAgeMs,
+                  cacheExpiresAtIso,
+                  cacheReason,
+                  cacheSourceRevision,
+                  redactionCounts,
+                  promptTokens: null,
+                  completionTokens: null,
+                  totalTokens: null,
+                  costMicroInr: 0,
+                  usagePending: false,
+                  costStatus: "confirmed_zero",
+                  limitResetAtIso: null,
+                  policyDecision: "allowed",
+                  policyCode: "allowed",
+                  schemaValidationStatus: "not_requested",
+                  repairAttempted: false,
+                  repairCostMicroInr: null,
+                  repairDurationMs: null,
+                  finalValidationStatus: "not_requested",
+                  attempts: [],
+                });
+
+                reply.header("x-veyra-cache", "hit");
+                if (cacheSimilarity !== null) {
+                  reply.header("x-veyra-cache-similarity", String(cacheSimilarity));
+                }
+                if (wantsStream) {
+                  const ssePayload = buildValidatedSsePayload({
+                    requestId: responseId,
+                    model: lookup.entry.responseModel,
+                    content: lookup.entry.approvedAnswer,
+                    finishReason: "stop",
+                    usage: {
+                      promptTokens: null,
+                      completionTokens: null,
+                      totalTokens: null,
+                    },
+                  });
+                  return await reply
+                    .code(200)
+                    .header("x-request-id", requestId)
+                    .header("content-type", "text/event-stream; charset=utf-8")
+                    .header("cache-control", "no-cache")
+                    .send(ssePayload);
+                }
+                return await reply
+                  .code(200)
+                  .header("x-request-id", requestId)
+                  .send({
+                    id: responseId,
+                    object: "chat.completion",
+                    created: Math.floor(clock.now() / 1000),
+                    model: lookup.entry.responseModel,
+                    choices: [
+                      {
+                        index: 0,
+                        message: { role: "assistant", content: lookup.entry.approvedAnswer },
+                        finish_reason: "stop",
+                      },
+                    ],
+                  });
+              }
+              cacheDecision = "miss";
+              pendingCacheWrite = {
+                partition,
+                question: singleUserText,
+                embedding: emb.vector,
+                ttlSeconds: cacheCfg.ttlSeconds,
+                configRevision: cacheCfg.revision,
+                sourceRevision,
+              };
+            } catch {
+              cacheDecision = "cache_unavailable";
+              cacheEligible = false;
+              cacheReason = "Semantic cache or embedder failed; bypassed to live provider.";
+            }
+          }
+        }
+      }
+    } else if (hasTools) {
+      cacheDecision = "bypassed_tool_call";
+    } else if (totalRedacted > 0) {
+      cacheDecision = "bypassed_pii";
+    }
 
     // 5. Build candidate list from authenticated team's route snapshot + prices + measured TTFT.
     const rawCandidates: RouteCandidate[] = [];
@@ -1164,7 +1421,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         usedFallback: false,
         finalProvider: null,
         cacheDecision,
-        cacheEligible: false,
+        cacheEligible,
+        cacheSimilarity,
+        cacheThreshold,
+        cacheAgeMs,
+        cacheExpiresAtIso,
+        cacheReason,
+        cacheSourceRevision,
         redactionCounts,
         promptTokens: null,
         completionTokens: null,
@@ -1302,7 +1565,13 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
         usedFallback,
         finalProvider: params.finalProvider,
         cacheDecision,
-        cacheEligible: false,
+        cacheEligible,
+        cacheSimilarity,
+        cacheThreshold,
+        cacheAgeMs,
+        cacheExpiresAtIso,
+        cacheReason,
+        cacheSourceRevision,
         redactionCounts,
         promptTokens: params.promptTokens,
         completionTokens: params.completionTokens,
@@ -2101,8 +2370,47 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
               synthetic: false,
             });
 
-            // Non-schema request: return directly.
+            // Non-schema request: populate approved FAQ cache ONLY when exact canonical answer is verified!
             if (compiledValidator === null || parsedFormat.kind !== "json_schema") {
+              if (pendingCacheWrite && deps.semanticCacheStore) {
+                const choice = extractChoiceContent(result.body);
+                const contentStr = choice.content ?? "";
+                if (!choice.refused && choice.finishReason === "stop" && contentStr.trim().length > 0) {
+                  try {
+                    const matchedFaq = await deps.semanticCacheStore.findApprovedFaqForAnswer({
+                      teamId: pendingCacheWrite.partition.teamId,
+                      environment: pendingCacheWrite.partition.environment,
+                      routeKey: pendingCacheWrite.partition.routeKey,
+                      locale: pendingCacheWrite.partition.locale,
+                      knowledgeRevision: pendingCacheWrite.partition.knowledgeRevision,
+                      answerText: contentStr,
+                    });
+                    if (matchedFaq) {
+                      const nowMs = clock.now();
+                      const stored = await deps.semanticCacheStore.store({
+                        partition: pendingCacheWrite.partition,
+                        approvedFaqId: matchedFaq.id,
+                        configRevision: pendingCacheWrite.configRevision,
+                        approvedSourceRevision: `${pendingCacheWrite.sourceRevision}|faq:${matchedFaq.id}`,
+                        sanitizedQuestion: pendingCacheWrite.question,
+                        approvedAnswer: matchedFaq.canonicalAnswer,
+                        responseModel: candidate.model,
+                        embedding: pendingCacheWrite.embedding,
+                        createdAtMs: nowMs,
+                        expiresAtMs: nowMs + pendingCacheWrite.ttlSeconds * 1000,
+                      });
+                      if (stored) {
+                        cacheExpiresAtIso = new Date(stored.expiresAtMs).toISOString();
+                        cacheSourceRevision = stored.approvedSourceRevision;
+                      }
+                    } else {
+                      cacheReason = "Completed answer did not match an active approved FAQ record; not cached.";
+                    }
+                  } catch {
+                    // Never fail live response on cache write error.
+                  }
+                }
+              }
               emitTerminalEvent({
                 gatewayStatus: "delivered",
                 finishReason: result.finishReason,
@@ -2112,6 +2420,7 @@ export function buildGatewayServer(deps: GatewayDeps): FastifyInstance {
                 completionTokens: result.usage.completionTokens,
                 totalTokens: result.usage.totalTokens,
               });
+              reply.header("x-veyra-cache", cacheDecision);
               return await reply
                 .code(200)
                 .header("x-request-id", requestId)

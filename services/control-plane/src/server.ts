@@ -24,6 +24,7 @@ import type {
   OverviewStore,
   PromptEvalStore,
   RoutingStudioStore,
+  SemanticCacheStore,
   TeamAdminStore,
   TeamRecord,
   TraceStore,
@@ -70,6 +71,7 @@ export interface ControlPlaneDeps {
   teamAdminStore?: TeamAdminStore;
   routingStudioStore?: RoutingStudioStore;
   promptEvalStore?: PromptEvalStore;
+  semanticCacheStore?: SemanticCacheStore;
   /** Optional hook invoked when a new evaluation run is queued (wires BullMQ or local queue). */
   onEnqueueEvalRun?: (payload: { runId: string; teamId: string }) => Promise<void>;
   /** Optional cooperative cancel hook for queued/running evaluations. */
@@ -2103,7 +2105,22 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
               : "local",
           actor: { userId: session.userId, login: session.login, canManage: resolved.canManage },
         });
-        await deps.onEnqueueEvalRun({ runId: run.id, teamId: run.teamId });
+        try {
+          await deps.onEnqueueEvalRun({ runId: run.id, teamId: run.teamId });
+        } catch {
+          await deps.promptEvalStore.setEvalRunStatus(
+            run.id,
+            "failed",
+            "Failed to enqueue evaluation job; run marked failed for retry.",
+          );
+          return await reply.code(503).send({
+            error: {
+              message: "Failed to enqueue evaluation run; marked failed for retry.",
+              code: "eval_enqueue_failed",
+              runId: run.id,
+            },
+          });
+        }
         return await reply.code(202).send({ run });
       } catch (err) {
         return handlePromptErr(err, reply);
@@ -2230,6 +2247,136 @@ export function buildControlPlaneServer(deps: ControlPlaneDeps): FastifyInstance
       } catch (err) {
         return handlePromptErr(err, reply);
       }
+    },
+  );
+
+  app.get<{ Params: { slug: string; route: string } }>(
+    "/api/teams/:slug/routes/:route/cache",
+    async (request, reply) => {
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.semanticCacheStore) {
+        return reply.code(503).send({ error: { message: "Semantic cache store is not configured.", code: "cache_store_unavailable" } });
+      }
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved || !resolved.canRead) {
+        return reply.code(404).send({ error: { message: "Route not found.", code: "not_found" } });
+      }
+      const env =
+        resolved.team.environment === "production" ||
+        resolved.team.environment === "staging" ||
+        resolved.team.environment === "sandbox"
+          ? resolved.team.environment
+          : "local";
+      const cfg = await deps.semanticCacheStore.getConfig(
+        resolved.team.id,
+        env,
+        request.params.route.toLowerCase(),
+      );
+      return await reply.code(200).send({
+        config: cfg ?? {
+          teamId: resolved.team.id,
+          environment: env,
+          routeKey: request.params.route.toLowerCase(),
+          enabled: false,
+          approvedFaqOnly: true,
+          similarityThreshold: 0.88,
+          ttlSeconds: 3600,
+          knowledgeRevision: "kb-v1",
+          embeddingModelRevision: "Xenova/paraphrase-multilingual-MiniLM-L12-v2@rev1",
+          revision: 0,
+          updatedByLogin: "system",
+          updatedAtIso: new Date().toISOString(),
+        },
+        canManage: resolved.canManage,
+      });
+    },
+  );
+
+  app.put<{
+    Params: { slug: string; route: string };
+    Body: {
+      enabled?: boolean;
+      similarityThreshold?: number;
+      ttlSeconds?: number;
+      knowledgeRevision?: string;
+      expectedRevision?: number;
+    };
+  }>(
+    "/api/teams/:slug/routes/:route/cache",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) {
+        return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      }
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.semanticCacheStore) {
+        return reply.code(503).send({ error: { message: "Semantic cache store is not configured.", code: "cache_store_unavailable" } });
+      }
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved?.canManage) {
+        return reply.code(403).send({ error: { message: "Owner or operator role required.", code: "forbidden" } });
+      }
+      const env =
+        resolved.team.environment === "production" ||
+        resolved.team.environment === "staging" ||
+        resolved.team.environment === "sandbox"
+          ? resolved.team.environment
+          : "local";
+      try {
+        const cfg = await deps.semanticCacheStore.upsertConfig({
+          teamId: resolved.team.id,
+          environment: env,
+          routeKey: request.params.route.toLowerCase(),
+          enabled: Boolean(request.body.enabled),
+          similarityThreshold: request.body.similarityThreshold ?? 0.88,
+          ttlSeconds: request.body.ttlSeconds ?? 3600,
+          ...(request.body.knowledgeRevision ? { knowledgeRevision: request.body.knowledgeRevision } : {}),
+          ...(request.body.expectedRevision !== undefined && request.body.expectedRevision > 0
+            ? { expectedRevision: request.body.expectedRevision }
+            : {}),
+          actorLogin: session.login,
+        });
+        return await reply.code(200).send({ config: cfg });
+      } catch (err) {
+        return reply.code(409).send({
+          error: {
+            message: err instanceof Error ? err.message : "Failed to update cache config.",
+            code: "cache_config_conflict",
+          },
+        });
+      }
+    },
+  );
+
+  app.post<{ Params: { slug: string; route: string } }>(
+    "/api/teams/:slug/routes/:route/cache/invalidate",
+    async (request, reply) => {
+      if (!verifySameOriginMutation(request)) {
+        return reply.code(403).send({ error: { message: "CSRF rejected.", code: "csrf_rejected" } });
+      }
+      const session = await resolveWorkspaceSession(request);
+      if (!session) return reply.code(401).send({ error: { message: "Not authenticated.", code: "unauthorized" } });
+      if (!deps.semanticCacheStore) {
+        return reply.code(503).send({ error: { message: "Semantic cache store is not configured.", code: "cache_store_unavailable" } });
+      }
+      const resolved = await resolvePromptTeam(session, request.params.slug);
+      if (!resolved?.canManage) {
+        return reply.code(403).send({ error: { message: "Owner or operator role required.", code: "forbidden" } });
+      }
+      const env =
+        resolved.team.environment === "production" ||
+        resolved.team.environment === "staging" ||
+        resolved.team.environment === "sandbox"
+          ? resolved.team.environment
+          : "local";
+      const out = await deps.semanticCacheStore.invalidate({
+        teamId: resolved.team.id,
+        environment: env,
+        routeKey: request.params.route.toLowerCase(),
+        nowMs: Date.now(),
+      });
+      return await reply.code(200).send(out);
     },
   );
 

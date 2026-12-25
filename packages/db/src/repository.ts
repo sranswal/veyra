@@ -303,6 +303,12 @@ export function traceEventToRecord(
   if (event.routeVersion !== undefined) {
     record.routeVersion = event.routeVersion;
   }
+  if (event.cacheSimilarity !== undefined) record.cacheSimilarity = event.cacheSimilarity;
+  if (event.cacheThreshold !== undefined) record.cacheThreshold = event.cacheThreshold;
+  if (event.cacheAgeMs !== undefined) record.cacheAgeMs = event.cacheAgeMs;
+  if (event.cacheExpiresAtIso !== undefined) record.cacheExpiresAtIso = event.cacheExpiresAtIso;
+  if (event.cacheReason !== undefined) record.cacheReason = event.cacheReason;
+  if (event.cacheSourceRevision !== undefined) record.cacheSourceRevision = event.cacheSourceRevision;
   return record;
 }
 
@@ -548,6 +554,12 @@ interface TraceRequestRow {
   streamed: boolean;
   cache_decision: TraceEventV2["cacheDecision"];
   cache_eligible: boolean;
+  cache_similarity?: number | null;
+  cache_threshold?: number | null;
+  cache_age_ms?: number | null;
+  cache_expires_at?: Date | null;
+  cache_reason?: string | null;
+  cache_source_revision?: string | null;
   redaction_counts: Partial<Record<RedactionCategory, number>>;
   prompt_tokens: number | null;
   completion_tokens: number | null;
@@ -617,6 +629,16 @@ function rowToTraceRecord(
     finalProvider: row.final_provider ?? ordered[ordered.length - 1]?.provider ?? null,
     cacheDecision: row.cache_decision,
     cacheEligible: row.cache_eligible,
+    ...(row.cache_similarity !== undefined ? { cacheSimilarity: row.cache_similarity } : {}),
+    ...(row.cache_threshold !== undefined ? { cacheThreshold: row.cache_threshold } : {}),
+    ...(row.cache_age_ms !== undefined ? { cacheAgeMs: row.cache_age_ms } : {}),
+    ...(row.cache_expires_at !== undefined
+      ? { cacheExpiresAtIso: row.cache_expires_at ? row.cache_expires_at.toISOString() : null }
+      : {}),
+    ...(row.cache_reason !== undefined ? { cacheReason: row.cache_reason } : {}),
+    ...(row.cache_source_revision !== undefined
+      ? { cacheSourceRevision: row.cache_source_revision }
+      : {}),
     redactionCounts: row.redaction_counts,
     promptTokens: row.prompt_tokens,
     completionTokens: row.completion_tokens,
@@ -680,7 +702,9 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             policy_decision, policy_code, schema_validation_status,
             repair_attempted, repair_cost_micro_inr, repair_duration_ms, final_validation_status,
             route_key, route_version,
-            prompt_name, prompt_version, prompt_digest
+            prompt_name, prompt_version, prompt_digest,
+            cache_similarity, cache_threshold, cache_age_ms,
+            cache_expires_at, cache_reason, cache_source_revision
           ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
@@ -691,7 +715,8 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             $28, $29, $30,
             $31, $32, $33, $34,
             $35, $36,
-            $37, $38, $39
+            $37, $38, $39,
+            $40, $41, $42, $43, $44, $45
           )
           ON CONFLICT (event_id) DO NOTHING
           RETURNING request_id`,
@@ -735,6 +760,12 @@ export function createPostgresTraceStore(pool: Pool): TraceStore {
             event.promptName ?? null,
             event.promptVersion ?? null,
             event.promptDigest ?? null,
+            event.cacheSimilarity ?? null,
+            event.cacheThreshold ?? null,
+            event.cacheAgeMs ?? null,
+            event.cacheExpiresAtIso ?? null,
+            event.cacheReason ?? null,
+            event.cacheSourceRevision ?? null,
           ],
         );
 

@@ -8,7 +8,7 @@ import {
   type ProviderAdapterConfig,
 } from "./types.js";
 
-function createOpenAiCompatibleAdapter(
+export function createOpenAiCompatibleAdapter(
   provider: ProviderId,
   config: ProviderAdapterConfig,
 ): ProviderAdapter {

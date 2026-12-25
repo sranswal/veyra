@@ -12,6 +12,9 @@
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
+import { createIsolatedChaosRunner } from "../services/gateway/dist/chaos.js";
+import { listRedactionDemoSamples, runSyntheticRedactionDemo } from "../services/gateway/dist/redactionDemo.js";
 import { buildRefundAgentServer } from "../apps/refund-agent/dist/server.js";
 import {
   DEFAULT_REFUND_PROMPT_NAME,
@@ -44,7 +47,7 @@ import { buildGatewayServer } from "../services/gateway/dist/server.js";
 import { NonBlockingTraceBuffer } from "../services/gateway/dist/traceBuffer.js";
 
 const serveMode = process.argv.includes("--serve");
-const PEPPER = "0123456789abcdef0123456789abcdef";
+const PEPPER = randomBytes(32).toString("hex");
 const PRICES = [
   { id: "pr_o_06", provider: "openai", model: "gpt-4o-sim", promptMicroInrPer1k: 4000, completionMicroInrPer1k: 8000, fxRevision: "fx-sim-06" },
   { id: "pr_g_06", provider: "groq", model: "llama-fast-sim", promptMicroInrPer1k: 1500, completionMicroInrPer1k: 3000, fxRevision: "fx-sim-06" },
@@ -59,7 +62,7 @@ const EVAL_MODELS = [
  * Reads ONLY the rendered system prompt text, natural customer message, and tool results.
  * NEVER reads caseKey, expectedOutcome, expectedRawDecision, or prompt version labels!
  */
-function startEvalUpstream(provider, stats) {
+function startEvalUpstream(provider, stats, hosted) {
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
       const chunks = [];
@@ -68,7 +71,7 @@ function startEvalUpstream(provider, stats) {
         stats.hits[provider] += 1;
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const msgs = Array.isArray(body.messages) ? body.messages : [];
-        stats.seenBodies.push(JSON.stringify(msgs));
+        if (!hosted) stats.seenBodies.push(JSON.stringify(msgs));
 
         const sysText = String(msgs.find((m) => m.role === "system")?.content ?? "");
         const hasHardenedInstructions = /hindi negation/i.test(sysText);
@@ -218,10 +221,10 @@ function startEvalUpstream(provider, stats) {
   });
 }
 
-async function main() {
+export async function main(hosted = false) {
   const stats = { hits: { openai: 0, groq: 0 }, seenBodies: [] };
-  const openaiUp = await startEvalUpstream("openai", stats);
-  const groqUp = await startEvalUpstream("groq", stats);
+  const openaiUp = await startEvalUpstream("openai", stats, hosted);
+  const groqUp = await startEvalUpstream("groq", stats, hosted);
 
   const ledger = createMemoryBudgetLedger(systemClock, PRICES);
   const rateLimiter = createMemoryRateLimiter(systemClock);
@@ -396,15 +399,24 @@ async function main() {
     },
   ];
   const sessionStore = createMemorySessionStore({ environment: "Sandbox", isSimulated: true, users: seededUsers });
-  const overviewStore = createMemoryOverviewStore(() => ({
+  const overviewData = async () => ({
     teams: [{ id: "team_support", slug: "support", name: "Support", environment: "sandbox" }],
     events: Array.from(traceById.values()),
-    ledgerUsage: [],
-    pendingHolds: [],
+    ledgerUsage: await ledger.listAttemptRecords(),
+    pendingHolds: await ledger.listPendingHolds(),
     droppedEventCount: 0,
-  }));
+  });
+  const overviewStore = { async getOverview(options) {
+    const data = await overviewData();
+    return createMemoryOverviewStore(() => data).getOverview(options);
+  }};
 
   const controlPlane = buildControlPlaneServer({
+    configuredProviders: ["openai","groq"],
+    getRouteCatalog: async () => PRICES.map((p,priority) => ({...p,priceRevisionId:p.id,priority,enabled:true,capabilities:{tools:true,stream:true}})),
+    chaosRunner: createIsolatedChaosRunner({prices:PRICES,candidateMetadata:{}}),
+    redactionDemoSamples: listRedactionDemoSamples(),
+    runRedactionDemo: runSyntheticRedactionDemo,
     store: traceStore,
     overviewStore,
     teamAdminStore,
@@ -433,6 +445,10 @@ async function main() {
 
   const orderStore = createMemoryMockOrderStore();
   const refundAgent = buildRefundAgentServer({
+    lookupTraceMeta: async (id) => {
+      const ev = traceById.get(id);
+      return ev ? {...ev, provider:ev.finalProvider, model:ev.attempts.at(-1)?.model} : null;
+    },
     orderStore,
     gatewayBaseUrl: gwUrl,
     gatewayApiKey: agentKey.secret,
@@ -463,6 +479,17 @@ async function main() {
 
   await refundAgent.listen({ host: "127.0.0.1", port: serveMode ? 3003 : 0 });
   const agentUrl = `http://127.0.0.1:${refundAgent.server.address().port}`;
+
+  if (hosted) {
+    const login = await controlPlane.inject({method:"POST",url:"/api/auth/session/select",payload:{personaId:"owner"}});
+    if (login.statusCode !== 200) throw new Error("Sandbox initialization failed");
+    return {cpUrl, agentUrl, gwUrl, cookie:login.headers["set-cookie"].split(";")[0],
+      async close() {
+        await Promise.all([refundAgent.close(),gateway.close(),controlPlane.close()]);
+        openaiUp.server.close();
+        groqUp.server.close();
+      }};
+  }
 
   if (serveMode) {
     console.log(
@@ -600,7 +627,7 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+if (process.argv[1]?.endsWith("sim-06.mjs")) main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

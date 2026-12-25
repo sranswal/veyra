@@ -15,6 +15,7 @@
     "start:control-plane": "pnpm --filter @veyra/control-plane start",
     "start:trace-worker": "pnpm --filter @veyra/trace-worker start",
     "start:refund-agent": "pnpm --filter @veyra/refund-agent start",
+    "start:embedder": "pnpm --filter @veyra/embedder start",
     "db:migrate": "pnpm --filter @veyra/db migrate",
     "db:provision": "pnpm --filter @veyra/db provision",
     "sim:local": "node scripts/sim-local.mjs",
@@ -25,13 +26,15 @@
     "sim:04c": "node scripts/sim-04c.mjs",
     "sim:05": "node scripts/sim-05.mjs",
     "sim:06": "node scripts/sim-06.mjs",
+    "sim:07": "node scripts/sim-07.mjs",
+    "verify:embeddings": "node scripts/verify-local-embeddings.mjs",
     "test:infra": "node tests/integration/infra-gate.mjs",
     "test:infra:06": "node tests/integration/prompts-evals-gate.mjs",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "build": "pnpm --filter @veyra/contracts build && pnpm --filter @veyra/db build && pnpm --filter @veyra/provider-adapters build && pnpm --filter @veyra/ui build && pnpm --filter @veyra/gateway build && pnpm --filter @veyra/trace-worker build && pnpm --filter @veyra/control-plane build && pnpm --filter @veyra/eval-runner build && pnpm --filter @veyra/refund-agent build && pnpm --filter @veyra/admin build"
+    "build": "pnpm --filter @veyra/contracts build && pnpm --filter @veyra/db build && pnpm --filter @veyra/provider-adapters build && pnpm --filter @veyra/ui build && pnpm --filter @veyra/embedder build && pnpm --filter @veyra/gateway build && pnpm --filter @veyra/trace-worker build && pnpm --filter @veyra/eval-runner build && pnpm --filter @veyra/control-plane build && pnpm --filter @veyra/refund-agent build && pnpm --filter @veyra/admin build"
   },
   "devDependencies": {
     "@eslint/js": "9.39.1",

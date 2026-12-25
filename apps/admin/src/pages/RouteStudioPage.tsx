@@ -16,6 +16,7 @@ import {
   type SimulationPersonaOption,
 } from "../data/repository.js";
 import { ChaosPlaygroundPanel } from "./ChaosPlaygroundPanel.js";
+import { CachePolicyPanel } from "./CachePolicyPanel.js";
 import { PrivacyLensPanel } from "./PrivacyLensPanel.js";
 import styles from "./RouteStudioPage.module.css";
 
@@ -415,7 +416,8 @@ export function RouteStudioPage({
         />
       ) : (
         <>
-          <div className={styles.studioGrid}>
+          <CachePolicyPanel teamSlug={team} routeKey={route} />
+          <div className={styles.studioGrid} style={{ marginTop: "20px" }}>
             {/* LEFT (3): Policy & ordered approved deployments */}
             <section className={styles.panel} aria-labelledby="policy-editor-heading">
               <h2 id="policy-editor-heading" className={styles.panelTitle}>

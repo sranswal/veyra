@@ -7,3 +7,4 @@ export * from "./admin.js";
 export * from "./routing.js";
 export * from "./refund.js";
 export * from "./prompts.js";
+export * from "./cache.js";
