@@ -65,11 +65,18 @@ const EVAL_MODELS = [
 function startEvalUpstream(provider, stats, hosted) {
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
+      if (req.method !== "POST") return res.writeHead(405).end();
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (!Array.isArray(body?.messages)) return res.writeHead(400).end();
+        } catch {
+          return res.writeHead(400).end();
+        }
         stats.hits[provider] += 1;
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const msgs = Array.isArray(body.messages) ? body.messages : [];
         if (!hosted) stats.seenBodies.push(JSON.stringify(msgs));
 
