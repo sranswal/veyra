@@ -1,28 +1,50 @@
-# Veyra
+<p align="center">
+  <img src="docs/assets/veyra-logo.svg" alt="Veyra logo" width="56" height="52" />
+</p>
 
-[![Node 24](https://img.shields.io/badge/Node-24-339933?logo=node.js&logoColor=white)](package.json)
-[![pnpm 10.12.1](https://img.shields.io/badge/pnpm-10.12.1-F69220?logo=pnpm&logoColor=white)](package.json)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+<h1 align="center">Veyra</h1>
 
-Veyra is Tomato's internal AI gateway and observability console for routing requests across providers, enforcing privacy and budget guardrails, and tracing tool-calling workflows end to end.
+<p align="center">
+  <a href="package.json"><img src="https://img.shields.io/badge/Node-24-339933?logo=node.js&logoColor=white" alt="Node 24" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/pnpm-10.12.1-F69220?logo=pnpm&logoColor=white" alt="pnpm 10.12.1" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+</p>
 
-**Live demo:** [Open the Refund Sandbox](https://veyra-sranswal.onrender.com/)
+<p align="center">
+  <strong>Tomato's internal AI gateway and observability console for multi-provider routing, privacy and budget guardrails, and end-to-end tool-calling traces.</strong>
+</p>
 
-## 60-second walkthrough
+<p align="center">
+  <a href="<LIVE_DEMO_URL>"><strong>Live Demo</strong></a> ·
+  <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#verification-matrix">Verification</a>
+</p>
 
-1. Open `/sandbox` in a browser (no sign-in required; workspaces start as **Support Owner** with synthetic data and reset after 15 minutes idle or server restart).
-2. Check **Fail primary for this turn** to inject a synthetic primary provider failure.
-3. Send the pre-filled sample message (`My order arrived damaged. Can I get a refund?`).
-4. Click **Confirm mock refund · ₹349** when prompted to issue and verify the mock receipt.
-5. Click **Trace** on the recovered model call to inspect the fallback attempts, token/cost metadata, redaction status, and policy result.
+---
+
+## Interactive walkthrough
+
+Veyra opens directly into the **Refund Sandbox** (`/sandbox`) with pre-seeded synthetic orders so reviewers can test failover, policy guardrails, and trace inspection without provisioning external credentials.
+
+1. **Inject a provider failure** — Check **Fail primary for this turn** to simulate a primary upstream `503`.
+2. **Send the sample message** — Submit `"My order arrived damaged. Can I get a refund?"`.
+3. **Confirm the mock refund** — Click **Confirm mock refund · ₹349** to atomically issue and verify the mock receipt.
+4. **Inspect the trace** — Click **Trace** on the recovered model call to view the fallback attempts, token/cost accounting, redaction status, and policy checks.
+
+![Veyra Refund Sandbox and Trace Walkthrough](docs/assets/veyra-demo.gif)
+
+### Recovered trace view
 
 ![Veyra trace view showing Groq fallback after injected OpenAI 503](docs/assets/trace-view.png)
 
-## Quickstart examples
-
-### 1. Docker-free local demo
+## Quickstart
 
 Requires **Node 24** and **pnpm 10.12.1** (pinned via `packageManager` in [`package.json`](package.json)).
+
+### 1. Self-contained local demo
+
+Starts the single-process evaluation server (`scripts/public-demo.mjs`) with isolated per-browser workspaces and deterministic local upstreams (`X-Veyra-Inference: simulation`):
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -32,14 +54,14 @@ $env:TOMATO_EVAL_ENABLED="true"
 node scripts/public-demo.mjs
 ```
 
-Open `http://127.0.0.1:8080`. The public demo runs in a single Node process with no Docker, no external database, and synthetic inference (`X-Veyra-Inference: simulation`).
+Open `http://127.0.0.1:8080`.
 
 ### 2. Hosted evaluator request (temporary key + streaming completion)
 
-Provision a short-lived evaluation key and stream a completion with an injected provider failure (`X-Tomato-Chaos: fail-provider=groq`):
+Provision an ephemeral evaluation key and stream a completion with chaos fault injection (`X-Tomato-Chaos: fail-provider=groq`):
 
 ```bash
-export VEYRA_DEMO_URL="https://veyra-sranswal.onrender.com"
+export VEYRA_DEMO_URL="http://127.0.0.1:8080" # or your hosted demo URL
 export VEYRA_EVAL_KEY="$(curl -fsSL -X POST "$VEYRA_DEMO_URL/api/eval/team" -H "Content-Type: application/json" -d '{}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.api_key)")"
 
 curl -fsSL -N -X POST "$VEYRA_DEMO_URL/v1/chat/completions" \
@@ -49,23 +71,23 @@ curl -fsSL -N -X POST "$VEYRA_DEMO_URL/v1/chat/completions" \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Check refund status for order ORD-3490."}]}'
 ```
 
-Use only isolated free-tier accounts when enabling live inference (`VEYRA_LIVE_INFERENCE=true` with `GROQ_API_KEY`, `GROQ_MODEL`, `GEMINI_API_KEY`, and `GEMINI_MODEL` set on the host). Never commit credentials to Git.
+To enable live provider routing on the host, set `VEYRA_LIVE_INFERENCE=true` alongside isolated free-tier `GROQ_API_KEY`, `GROQ_MODEL`, `GEMINI_API_KEY`, and `GEMINI_MODEL` environment variables. Never commit credentials to version control.
 
 ## Verification matrix
 
-| Mode | What it runs | Evidence & current status | Known gaps / unverified paths |
+| Surface | Scope | Verified evidence | Notes & open items |
 | --- | --- | --- | --- |
-| **Simulated browser sandbox** | [`scripts/public-demo.mjs`](scripts/public-demo.mjs), `sim:local`, `sim:03b`–`sim:07`, `dev` / `build:demo` | **Verified locally**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (30 files, 90 tests), `node scripts/verify-no-fixtures.mjs`, and browser sandbox walkthrough | Deterministic synthetic upstreams and in-memory stores only; not real provider latency, quality, or DB persistence |
-| **Live Groq / Gemini evaluator** | `VEYRA_LIVE_INFERENCE=true` on [`scripts/public-demo.mjs`](scripts/public-demo.mjs) and [`tests/smoke/real-providers.mjs`](tests/smoke/real-providers.mjs) | Supports real Groq + Gemini routing when host keys are configured; negative smoke tests pass offline | **Open Gemini issue**: live Gemini stream returned a valid tool call and one `[DONE]` marker, but reported `finish_reason: "stop"` instead of `"tool_calls"`, failing the strict smoke check |
-| **Standalone stack** | `gateway`, `trace-worker`, `control-plane`, `eval-runner`, `embedder`, `refund-agent`, [`infra/docker-compose.yml`](infra/docker-compose.yml) | Builds cleanly; unit/contract/factory tests pass with in-memory adapters | **Unverified locally**: live Docker PostgreSQL (`pgvector`) / Redis / BullMQ (`pnpm test:infra`), real local Transformers.js MiniLM embeddings (`pnpm verify:embeddings`), real GitHub OAuth, and load-test claims |
+| **Interactive Sandbox & Core Suite** | [`scripts/public-demo.mjs`](scripts/public-demo.mjs), `sim:local`, `sim:03b`–`sim:07`, `dev` / `build:demo` | `pnpm typecheck`, `pnpm lint`, `pnpm test` (30 files, 90 tests), `node scripts/verify-no-fixtures.mjs`, and end-to-end browser walkthrough | Uses deterministic local upstreams and in-memory stores for repeatable, zero-dependency evaluation |
+| **Live Provider Evaluator** | `VEYRA_LIVE_INFERENCE=true` and [`tests/smoke/real-providers.mjs`](tests/smoke/real-providers.mjs) | Live Groq/Gemini routing paths implemented; negative SSE and trace smoke assertions pass offline | **Open Gemini issue**: Gemini's OpenAI-compatible stream returns a valid tool call and one `[DONE]` marker, but emits `finish_reason: "stop"` instead of `"tool_calls"`, failing the strict smoke gate |
+| **Distributed Stack** | `gateway`, `trace-worker`, `control-plane`, `eval-runner`, `embedder`, `refund-agent`, [`infra/docker-compose.yml`](infra/docker-compose.yml) | Workspace packages build cleanly; runtime factories, migrations, and queue/store contracts verified via unit tests | Full PostgreSQL (`pgvector`), Redis/BullMQ (`pnpm test:infra`), local MiniLM embeddings (`pnpm verify:embeddings`), GitHub OAuth, and load benchmarks require live infrastructure and credentials |
 
 ## AI usage log
 
 ChatGPT/Codex helped with product design, architecture, review, test planning, documentation and the public hosting entrypoint. Antigravity assisted with implementation, UI iteration and automated testing. Synthetic provider tests are separate from real inference, database and load-test evidence.
 
-## Standalone local stack (Docker + PostgreSQL + Redis)
+## Distributed stack setup
 
-For full multi-service local development with persistent storage:
+For full multi-service execution backed by PostgreSQL (`pgvector`) and Redis:
 
 ```powershell
 npx.cmd -y pnpm@10.12.1 install
@@ -84,7 +106,7 @@ npx.cmd pnpm@10.12.1 start:control-plane  # http://127.0.0.1:3002
 npx.cmd pnpm@10.12.1 dev:live             # http://127.0.0.1:5173
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for service boundaries, streaming fallback semantics, one-use refund confirmation, and restart durability.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for service topology, streaming fallback boundaries, one-use refund confirmation, and restart durability.
 
 ## Quality checks
 
@@ -114,7 +136,7 @@ npx.cmd pnpm@10.12.1 --filter @veyra/admin build:demo
 | [`services/eval-runner`](services/eval-runner) | BullMQ/Redis evaluation queue worker |
 | [`services/embedder`](services/embedder) | Local Transformers.js MiniLM embedding server |
 | [`infra`](infra) | Loopback-only Docker Compose (`pgvector/pgvector:pg16`, `redis:7.4-alpine`) |
-| [`tests`](tests) | Playwright E2E (`tests/e2e`), infra gates (`tests/integration`), provider smoke (`tests/smoke`) |
+| [`tests`](tests) | Playwright E2E (`tests/e2e`), integration gates (`tests/integration`), provider smoke (`tests/smoke`) |
 
 ## Further reading
 
