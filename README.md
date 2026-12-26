@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="<LIVE_DEMO_URL>"><strong>Live Demo</strong></a> ·
+  <a href="https://veyra-sranswal.onrender.com"><strong>Live Demo</strong></a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#verification-matrix">Verification</a>
